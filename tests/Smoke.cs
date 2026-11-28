@@ -1,0 +1,200 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using LeafReader;
+
+class Smoke {
+    static void Check(bool ok,string name) {
+        if(!ok)throw new Exception(name);
+        Console.WriteLine("PASS "+name);
+    }
+    static void Add(ZipArchive zip,string path,string xml) {
+        using(var output=new StreamWriter(zip.CreateEntry(path).Open(),new UTF8Encoding(false)))output.Write(xml);
+    }
+    static void Fixtures(string dir) {
+        File.WriteAllText(Path.Combine(dir,"book.txt"),"第一章 天色\n"+string.Concat(Enumerable.Repeat("银杏树旁的风。",400))+"\n第二章 雨后\n正文",Encoding.GetEncoding(936));
+        using(var zip=ZipFile.Open(Path.Combine(dir,"book.epub"),ZipArchiveMode.Create)) {
+            Add(zip,"META-INF/container.xml","<container><rootfile full-path='OPS/book.opf'/></container>");
+            Add(zip,"OPS/book.opf","<package><metadata><title>测试书</title></metadata><manifest><item id='b' href='b.xhtml' media-type='application/xhtml+xml'/><item id='a' href='a.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='a'/><itemref idref='b'/></spine></package>");
+            Add(zip,"OPS/a.xhtml","<html><body><h1>第一章</h1><p>第一段文字</p></body></html>");
+            Add(zip,"OPS/b.xhtml","<html><body><h1>第二章</h1><p>第二段文字</p></body></html>");
+        }
+        var pdf=new StringBuilder("%PDF-1.4\n");
+        var draw="0.1 0.5 0.2 rg 30 30 160 210 re f";
+        string[] blocks={"<< /Type /Catalog /Pages 2 0 R >>","<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 420] /Contents 5 0 R /Resources << >> >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 420 300] /Contents 5 0 R /Resources << >> >>",
+            "<< /Length "+draw.Length+" >>\nstream\n"+draw+"\nendstream"};
+        var offsets=new StringBuilder("0000000000 65535 f \n");
+        for(int i=0;i<blocks.Length;i++){offsets.Append(pdf.Length.ToString("D10")+" 00000 n \n");pdf.Append((i+1)+" 0 obj\n"+blocks[i]+"\nendobj\n");}
+        int pos=pdf.Length;pdf.Append("xref\n0 6\n"+offsets+"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n"+pos+"\n%%EOF");
+        File.WriteAllText(Path.Combine(dir,"book.pdf"),pdf.ToString(),Encoding.ASCII);
+    }
+    static System.Collections.Generic.IEnumerable<DependencyObject> Descendants(DependencyObject d) {
+        yield return d;
+        foreach(var child in LogicalTreeHelper.GetChildren(d).OfType<DependencyObject>())
+            foreach(var x in Descendants(child)) yield return x;
+    }
+    static void Fire(ButtonBase b) { b.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,b)); }
+    static void Layout(Grid root,int width,int height) {
+        root.Measure(new Size(width,height));root.Arrange(new Rect(0,0,width,height));root.UpdateLayout();
+    }
+    static void Screenshot(Grid root,string path) {
+        var b=new RenderTargetBitmap((int)root.ActualWidth,(int)root.ActualHeight,96,96,PixelFormats.Pbgra32);
+        b.Render(root);
+        var png=new PngBitmapEncoder(); png.Frames.Add(BitmapFrame.Create(b));
+        using(var f=File.Create(path))png.Save(f);
+    }
+    static async Task Run(string[] args) {
+        var dir=Path.Combine(Path.GetTempPath(),"LeafReader-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        Fixtures(dir);var prefs=Preferences.Read(dir);
+        var txt=await Book.Open(Path.Combine(dir,"book.txt"));
+        Check(txt.Count>=3 && txt.Pages[0].Body.StartsWith("银杏") && txt.Pages.Last().Heading=="第二章 雨后","GBK TXT chapters and pagination");
+        Check(txt.Pages[0].StartsChapter && !txt.Pages[1].StartsChapter,"long chapter continues on pages without a new start");
+        var epub=await Book.Open(Path.Combine(dir,"book.epub"));
+        Check(epub.Title=="测试书" && epub.Count==2 && epub.Pages[0].Body=="第一段文字","EPUB spine order and paragraphs");
+        var pdf=await Book.Open(Path.Combine(dir,"book.pdf"));var img=await pdf.RenderPdf(0,320);
+        Check(pdf.Count==2 && img.PixelWidth>=320 && Math.Abs(img.PixelHeight/(double)img.PixelWidth-1.4)<.01,"system PDF renderer with mixed page sizes");
+        foreach(string ext in new[]{"txt","epub"}) {
+            string path=Path.Combine(dir,"拖放 测试."+ext);
+            File.Copy(Path.Combine(dir,"book."+ext),path);
+            var launch=Program.Startup(new[]{path},Preferences.Read(dir));
+            launch.Window.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent,launch.Window));
+            var wait=Stopwatch.StartNew();
+            while(!launch.Window.Title.StartsWith(ext=="txt"?"拖放 测试":"测试书") && wait.ElapsedMilliseconds<4000)await Task.Delay(20);
+            Check(wait.ElapsedMilliseconds<4000,"Explorer startup argument with spaces and Chinese: "+ext);
+            launch.Window.Close();
+        }
+        var r=new Reader(prefs);
+        r.Window.Width=1320;
+        var root=r.UI<Grid>("Root");
+        Fire(r.UI<Button>("SettingsToggle"));
+        if(r.UI<Border>("Settings").Visibility!=Visibility.Visible) Fire(r.UI<Button>("SettingsToggle"));
+        if(r.UI<Border>("Nav").Visibility!=Visibility.Visible) Fire(r.UI<Button>("NavToggle"));
+        Layout(root,1320,775);
+        await Task.Delay(350);Layout(root,1320,775);
+        var view=r.UI<ScrollViewer>("Viewport");var pages=r.UI<StackPanel>("Pages");
+        Check(pages.Children.Count==1 && pages.Children[0] is Canvas && view.ScrollableHeight>0,"continuous layout on startup");
+        if(args.Length>0)Screenshot(root,Path.Combine(args[0],"day.png"));
+        var strip=(Canvas)pages.Children[0];
+        Check(strip.Children.Count>=2,"adjacent pages available while scrolling");
+        var wheel=new System.Windows.Input.MouseWheelEventArgs(System.Windows.Input.Mouse.PrimaryDevice,Environment.TickCount,-120);
+        wheel.RoutedEvent=UIElement.PreviewMouseWheelEvent;view.RaiseEvent(wheel);
+        for(int i=0;i<20;i++){await Task.Delay(20);Layout(root,1320,775);}
+        Check(wheel.Handled && view.VerticalOffset>0,"wheel moves the continuous reading surface");
+        double second=Canvas.GetTop(strip.Children[1])+60;
+        view.ScrollToVerticalOffset(second); Layout(root,1320,775);await Task.Delay(100);
+        Check(r.UI<TextBox>("PageEntry").Text=="2","scroll across page boundary updates current page");
+        double offset=view.VerticalOffset;
+        view.ScrollToVerticalOffset(offset-30);Layout(root,1320,775);await Task.Delay(60);
+        Check(view.VerticalOffset<offset,"reverse scroll");
+        // Selectable page text
+        Func<TextBox> bodyBox=()=>((Canvas)pages.Children[0]).Children.OfType<FrameworkElement>()
+            .SelectMany(p=>Descendants(p)).OfType<TextBox>().OrderByDescending(t=>t.Text.Length).First();
+        var body=bodyBox();
+        Check(body.IsReadOnly && body.Text.Length>20,"page text is a read-only selectable box");
+        body.Focus();body.Select(0,6);body.Copy();
+        string copied=null;
+        // Clipboard managers can hold the clipboard briefly right after a copy.
+        for(int i=0;i<20 && copied==null;i++){
+            try{copied=Clipboard.GetText();}catch(System.Runtime.InteropServices.COMException){}
+            if(copied==null)await Task.Delay(50);
+        }
+        Check(copied==body.Text.Substring(0,6),"copy selected text to clipboard");
+        Check(body.ContextMenu!=null && body.ContextMenu.Items.Count==2,"right-click copy menu");
+        Fire((Button)r.UI<UniformGrid>("Spacing").Children[0]);Layout(root,1320,775);await Task.Delay(50);Layout(root,1320,775);
+        double tight=bodyBox().ActualHeight;
+        Fire((Button)r.UI<UniformGrid>("Spacing").Children[2]);Layout(root,1320,775);await Task.Delay(50);Layout(root,1320,775);
+        Check(bodyBox().ActualHeight>tight*1.2,"line spacing applies to selectable text");
+        Check(bodyBox().FontFamily.Source==(prefs.Serif?Reader.SerifFonts:Reader.SansFonts),"body uses the paired Latin + Chinese font list");
+        Fire((Button)r.UI<UniformGrid>("Fonts").Children[1]);Layout(root,1320,775);
+        Check(!prefs.Serif && bodyBox().FontFamily.Source==Reader.SansFonts,"sans option switches the body font");
+        Fire((Button)r.UI<UniformGrid>("Fonts").Children[0]);Layout(root,1320,775);
+        Check(prefs.Serif && bodyBox().FontFamily.Source==Reader.SerifFonts,"serif option switches back");
+        Fire((Button)r.UI<UniformGrid>("Spacing").Children[1]);
+        // Word-style zoom
+        r.ChangeZoom(10);int z1=prefs.Zoom;
+        Check(z1%10==0 && z1>0,"zoom step snaps to 10%: "+z1);
+        var slider=r.UI<Slider>("ZoomSlider");
+        slider.Value=50;Check(prefs.Zoom==100,"slider centre is 100%");
+        slider.Value=100;Check(prefs.Zoom==Reader.MaxZoom,"slider right end is max zoom");
+        slider.Value=0;Check(prefs.Zoom==Reader.MinZoom,"slider left end is min zoom");
+        await Task.Delay(300);Layout(root,1320,775);
+        Check((string)r.UI<Button>("ZoomPercent").Content==Reader.MinZoom+"%","zoom readout");
+        for(int i=0;i<40;i++)r.ChangeZoom(10);
+        Check(prefs.Zoom==Reader.MaxZoom,"zoom in clamps at max");
+        for(int i=0;i<8;i++){await Task.Delay(60);Layout(root,1320,775);}
+        Check(view.ScrollableWidth>0 && Math.Abs(view.HorizontalOffset-view.ScrollableWidth/2)<view.ScrollableWidth*.1+2,
+            "zoomed-in page stays centred horizontally");
+        r.ChangeZoom(-1000);Check(prefs.Zoom==Reader.MinZoom,"zoom out clamps at min");
+        prefs.Zoom=0;Fire((Button)r.UI<UniformGrid>("Spacing").Children[1]);Layout(root,1320,775);
+        // Full screen
+        bool settingsShown=r.UI<Border>("Settings").Visibility==Visibility.Visible;
+        r.ToggleFullScreen();Layout(root,1320,775);
+        Check(r.IsFullScreen && r.Window.WindowStyle==WindowStyle.None && r.Window.WindowState==WindowState.Maximized
+            && r.UI<Border>("TopBar").Visibility==Visibility.Collapsed && r.UI<Border>("Nav").Visibility==Visibility.Collapsed
+            && r.UI<Border>("Settings").Visibility==Visibility.Collapsed,"full screen hides window chrome and panels");
+        r.ToggleFullScreen();Layout(root,1320,775);
+        Check(!r.IsFullScreen && r.Window.WindowStyle==WindowStyle.SingleBorderWindow && r.UI<Border>("TopBar").Visibility==Visibility.Visible
+            && (r.UI<Border>("Settings").Visibility==Visibility.Visible)==settingsShown,"leaving full screen restores layout");
+        r.Window.WindowState=WindowState.Normal;
+        Fire(r.UI<Button>("Mark")); Fire(r.UI<Button>("MarksTab"));
+        Check(r.UI<ListBox>("Navigation").Items.Count==1,"bookmark under cursor page");
+        r.Go(0);Fire(r.UI<Button>("ContentsTab"));
+        Fire((Button)r.UI<UniformGrid>("Themes").Children[2]);Layout(root,1320,775);
+        if(args.Length>0)Screenshot(root,Path.Combine(args[0],"night.png"));
+        Check(prefs.Theme==2,"night palette");
+        r.UI<TextBox>("PaperHex").Text="#1a1B1c";r.UI<TextBox>("InkHex").Text="fFFFFF";
+        Fire(r.UI<Button>("ApplyColors"));
+        // Saving is debounced and any queued re-render restarts the timer, so poll instead of a fixed wait.
+        for(int i=0;i<60 && Preferences.Read(dir).TextColors[2]!="#FFFFFF";i++)await Task.Delay(50);
+        Check(Preferences.Read(dir).TextColors[2]=="#FFFFFF" && prefs.PaperColors[2]=="#1A1B1C","saved custom reading colors");
+        r.UI<TextBox>("InkHex").Text="oops";Fire(r.UI<Button>("ApplyColors"));
+        Check(r.UI<TextBlock>("ColorError").Visibility==Visibility.Visible && prefs.TextColors[2]=="#FFFFFF","invalid color preserves saved value");
+        await r.Load(Path.Combine(dir,"book.pdf"));Layout(root,1320,775);
+        Func<Image> pdfImage=()=>((Canvas)pages.Children[0]).Children.OfType<Border>().Select(x=>x.Child as Image).FirstOrDefault(x=>x!=null);
+        var timer=Stopwatch.StartNew();
+        while(pdfImage()==null && timer.ElapsedMilliseconds<8000){await Task.Delay(60);Layout(root,1320,775);}
+        Check(pdfImage()!=null,"PDF visible in continuous reader");
+        var bitmap=(BitmapSource)pdfImage().Source;var pix=new byte[4];
+        bitmap.CopyPixels(new Int32Rect(0,0,1,1),pix,4,0);
+        Check(pix[0]==28 && pix[1]==27 && pix[2]==26,"PDF white paper remapped for night reading");
+        Fire((Button)r.UI<UniformGrid>("Layouts").Children[2]);Layout(root,1320,775);
+        Check(pages.Children.Count==2,"two-page layout");
+        Fire((Button)r.UI<UniformGrid>("Layouts").Children[0]);await r.Load(Path.Combine(dir,"book.txt"));Layout(root,1320,775);
+        r.Go(2);Fire(r.UI<Button>("Mark"));
+        Func<bool> savedMark=()=>{var h=Preferences.Read(dir).Recent.FirstOrDefault(x=>x.Path.EndsWith(".txt"));return h!=null && h.Page==2 && h.Marks.Contains(2);};
+        for(int i=0;i<60 && !savedMark();i++)await Task.Delay(50);
+        var restored=Preferences.Read(dir);
+        var last=restored.Recent.First(x=>x.Path.EndsWith(".txt"));
+        Check(last.Page==2 && last.Marks.Contains(2) && restored.Theme==2,"persistent progress bookmarks and theme");
+        await r.Load(Path.Combine(dir,"book.epub"));await r.Load(Path.Combine(dir,"book.txt"));Layout(root,1320,775);
+        Check(r.UI<TextBox>("PageEntry").Text=="3","reopen resumes current page");
+        var titles=((Canvas)pages.Children[0]).Children.OfType<FrameworkElement>().SelectMany(p=>Descendants(p)).OfType<TextBox>()
+            .Where(t=>t.FontWeight==FontWeights.Bold).Select(t=>t.Text).ToList();
+        Check(titles.Count==titles.Distinct().Count() && titles.Count<((Canvas)pages.Children[0]).Children.Count,
+            "chapter title only on its first page: "+string.Join(" | ",titles));
+        Fire(r.UI<Button>("NavToggle"));Fire(r.UI<Button>("CloseSettings"));
+        Layout(root,660,480);await Task.Delay(260);Layout(root,660,480);
+        Check(view.ViewportWidth>500 && view.ScrollableWidth<2,"compact window fits text without horizontal scrolling");
+    }
+    [STAThread] static int Main(string[] args) {
+        var app=new Application { ShutdownMode=ShutdownMode.OnExplicitShutdown };
+        int result=0;
+        app.Dispatcher.BeginInvoke(new Action(async delegate {
+            try {await Run(args);}catch(Exception ex){Console.Error.WriteLine(ex); result=1;}finally{app.Shutdown();}
+        }));
+        app.Run();return result;
+    }
+}

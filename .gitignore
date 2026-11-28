@@ -1,0 +1,4 @@
+# Build output: run build.ps1 to produce it
+*.exe
+*.pdb
+.venv/

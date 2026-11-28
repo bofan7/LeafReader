@@ -1,0 +1,590 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+namespace LeafReader {
+    public class NavItem {
+        public int Page { get; set; }
+        public string Number { get; set; }
+        public string Label { get; set; }
+    }
+    public class Reader {
+        public readonly Window Window;
+        readonly Preferences pref;
+        Book book;
+        History record;
+        int page, renderVersion, openVersion;
+        PageStrip strip;
+        double pageOffset;
+        readonly SemaphoreSlim renderSlots = new SemaphoreSlim(2);
+        bool marks, updating, navOpen = true, settingsOpen = true;
+        readonly DispatcherTimer resizeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        readonly DispatcherTimer saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
+        readonly DispatcherTimer wheelTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(15) };
+        double wheelTarget;
+        public const int MinZoom = 25, MaxZoom = 400;
+        int zoomWheel;
+        bool fullScreen, restoreNav, restoreSettings, syncingSlider;
+        WindowState restoreState;
+        double hCentre=-1;
+        public bool IsFullScreen { get { return fullScreen; } }
+        static readonly string[][] palettes = {
+            new [] {"#F9FAF4","#303830","#566254","#DFE2D6","#365F45","#E3ECD9","#EEF0E7","#E6E9DE","#FBF9EF"},
+            new [] {"#FAF7EF","#382F24","#6D624F","#DFD8C8","#6B5831","#EDE4CB","#F1ECE0","#E7E1D3","#F9F2E0"},
+            new [] {"#242A26","#D8D8C7","#ACB5A7","#414A40","#BCD3A9","#354837","#303830","#1C211D","#2B302B"}
+        };
+        static readonly string[] keys = { "Surface","Ink","Muted","Line","Accent","Tint","Well","Desk","Paper" };
+        static readonly string[] themeNames = { "日间","暖纸","夜间" };
+        static readonly string[] chapterNumbers = { "一", "二", "三", "四" };
+
+        public Reader(Preferences preferences) {
+            pref = preferences;
+            using (var s = typeof(Reader).Assembly.GetManifestResourceStream("Window.xaml")) Window = (Window)XamlReader.Load(s);
+            Window.Width = Math.Min(Window.Width, SystemParameters.WorkArea.Width);
+            Window.Height = Math.Min(Window.Height, SystemParameters.WorkArea.Height);
+            navOpen = Window.Width >= 840; settingsOpen = Window.Width >= 1050;
+            pref.Theme = Clamp(pref.Theme,0,2); pref.Layout = Clamp(pref.Layout,0,2);
+            pref.FontSize = Clamp(pref.FontSize,13,30);
+            if (pref.Zoom < -2 || pref.Zoom > 0) pref.Zoom = Clamp(pref.Zoom,MinZoom,MaxZoom);
+            if (!(pref.LineHeight >= 1.35 && pref.LineHeight <= 2.4)) pref.LineHeight = 1.85;
+            ApplyPalette(); Wire(); SetBook(Book.Sample());
+        }
+        public T UI<T>(string name) where T : class { return (T)Window.FindName(name); }
+        static int Clamp(int n,int min,int max) { return Math.Max(min,Math.Min(n,max)); }
+        Brush Brush(string key) { return (Brush)Window.Resources[key]; }
+        static Brush ColorBrush(string value) { return new SolidColorBrush((Color)ColorConverter.ConvertFromString(value)); }
+        static string Hex(string value) {
+            string hex=(value??"").Trim();
+            if(hex.StartsWith("#"))hex=hex.Substring(1);
+            return hex.Length==6 && hex.All(Uri.IsHexDigit)?"#"+hex.ToUpperInvariant():null;
+        }
+        void SetColors(bool reset) {
+            string paper=Hex(UI<TextBox>("PaperHex").Text), ink=Hex(UI<TextBox>("InkHex").Text);
+            if(!reset && (paper==null || ink==null)) {
+                UI<TextBlock>("ColorError").Visibility=Visibility.Visible;return;
+            }
+            pref.PaperColors[pref.Theme]=reset?null:paper;
+            pref.TextColors[pref.Theme]=reset?null:ink;
+            ApplyPalette();UpdateView();
+        }
+        void ApplyPalette() {
+            for (int i = 0; i < keys.Length; ++i) Window.Resources[keys[i]] = ColorBrush(palettes[pref.Theme][i]);
+            Array.Resize(ref pref.PaperColors,3);Array.Resize(ref pref.TextColors,3);
+            string paper=Hex(pref.PaperColors[pref.Theme])??palettes[pref.Theme][8];
+            string ink=Hex(pref.TextColors[pref.Theme])??palettes[pref.Theme][1];
+            Window.Resources["Paper"]=ColorBrush(paper);Window.Resources["PageInk"]=ColorBrush(ink);
+            UI<TextBox>("PaperHex").Text=paper;UI<TextBox>("InkHex").Text=ink;
+            UI<TextBlock>("ColorError").Visibility=Visibility.Collapsed;
+        }
+        void Click(string name, Action action) { UI<Button>(name).Click += delegate { action(); }; }
+        void Wire() {
+            Click("ApplyColors",()=>SetColors(false));Click("ResetColors",()=>SetColors(true));
+            foreach(string field in new[]{"PaperHex","InkHex"}) UI<TextBox>(field).KeyDown+=(s,e)=>{
+                if(e.Key==Key.Enter){SetColors(false);e.Handled=true;}
+            };
+            Click("Open", PickFile); Click("Recent", RecentMenu); Click("SettingsToggle", () => SetPanel(false,!settingsOpen));
+            Click("CloseSettings", () => SetPanel(false,false)); Click("NavToggle", () => SetPanel(true,!navOpen));
+            Click("ContentsTab", () => { marks=false; BuildNav(); }); Click("MarksTab", () => { marks=true; BuildNav(); });
+            Click("Back", () => Go(page-Step)); Click("Next", () => Go(page+Step)); Click("Mark", ToggleMark);
+            Click("ZoomIn", () => ChangeZoom(10)); Click("ZoomOut", () => ChangeZoom(-10));
+            Click("ZoomMenu", () => ZoomOptions("ZoomMenu")); Click("ZoomPercent", () => ZoomOptions("ZoomPercent"));
+            Click("FullScreen", ToggleFullScreen); Click("FullScreenBar", ToggleFullScreen);
+            UI<Slider>("ZoomSlider").ValueChanged += (s,e) => {
+                if (syncingSlider) return;
+                int z = SliderToZoom(e.NewValue);
+                if (z != pref.Zoom) SetZoom(z, true);
+            };
+            UI<Slider>("ZoomSlider").LostMouseCapture += delegate { QueueRender(); };
+            Click("FontDown", () => { pref.FontSize=Clamp(pref.FontSize-1,13,30); UpdateView(); });
+            Click("FontUp", () => { pref.FontSize=Clamp(pref.FontSize+1,13,30); UpdateView(); });
+            var remember=UI<CheckBox>("Remember"); remember.IsChecked=pref.Remember;
+            remember.Click += delegate {
+                pref.Remember=remember.IsChecked==true;
+                if (!pref.Remember) foreach (var h in pref.Recent) {h.Page=0; h.Offset=0;}
+                else {record.Page=page;record.Offset=pageOffset;}
+                SaveSoon();
+            };
+            UI<ListBox>("Navigation").SelectionChanged += delegate {
+                var selected=UI<ListBox>("Navigation").SelectedItem as NavItem;
+                if (!updating && selected!=null) Go(selected.Page);
+            };
+            UI<TextBox>("PageEntry").KeyDown += (s,e) => {
+                if (e.Key == Key.Enter) {
+                    int val; if (int.TryParse(UI<TextBox>("PageEntry").Text,out val)) Go(Clamp(val,1,book.Count)-1);
+                    UI<TextBox>("PageEntry").Text=(page+1).ToString(); Keyboard.ClearFocus(); e.Handled=true;
+                }
+            };
+            Window.PreviewKeyDown += Keys;
+            Window.DragOver += (s,e) => { e.Effects=e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None; e.Handled=true; };
+            Window.Drop += async (s,e) => { var paths=e.Data.GetData(DataFormats.FileDrop) as string[]; if(paths!=null && paths.Length>0) await Load(paths[0]); };
+            resizeTimer.Tick += delegate { resizeTimer.Stop(); Render(); };
+            saveTimer.Tick += delegate { saveTimer.Stop(); Save(); };
+            Window.SizeChanged += (s,e) => { if (e.WidthChanged) Panels(); QueueRender(); };
+            UI<ScrollViewer>("Viewport").SizeChanged += delegate { QueueRender(); };
+            var viewport=UI<ScrollViewer>("Viewport");
+            viewport.ScrollChanged += (s,e) => {
+                if(hCentre>=0 && (e.ExtentWidthChange!=0 || e.ViewportWidthChange!=0)) {
+                    double c=hCentre; hCentre=-1;
+                    if(viewport.ScrollableWidth>0) viewport.ScrollToHorizontalOffset(Math.Max(0,Math.Min(viewport.ScrollableWidth,c*viewport.ExtentWidth-viewport.ViewportWidth/2)));
+                }
+                if(strip!=null && e.VerticalChange!=0) strip.Scrolled();
+            };
+            viewport.PreviewMouseWheel += (s,e) => {
+                if(Keyboard.Modifiers==ModifierKeys.Control) {
+                    // Ctrl + wheel (and touchpad pinch) zooms in 10% steps, as in Word.
+                    // Touchpads send small deltas, so accumulate them into whole notches.
+                    zoomWheel+=e.Delta;
+                    int notches=zoomWheel/120;
+                    if(notches!=0) {zoomWheel-=notches*120; ChangeZoom(notches*10,true);}
+                    e.Handled=true; return;
+                }
+                if(Keyboard.Modifiers==ModifierKeys.Shift) {
+                    viewport.ScrollToHorizontalOffset(viewport.HorizontalOffset-e.Delta/120.0*48);
+                    e.Handled=true; return;
+                }
+                if(Keyboard.Modifiers!=ModifierKeys.None || pref.Layout!=0)return;
+                int lines=SystemParameters.WheelScrollLines;
+                double step=lines<0?viewport.ViewportHeight*.9:lines*18;
+                double origin=wheelTimer.IsEnabled?wheelTarget:viewport.VerticalOffset;
+                wheelTarget=Math.Max(0,Math.Min(viewport.ScrollableHeight,origin-step*e.Delta/120.0));
+                if(SystemParameters.ClientAreaAnimation)wheelTimer.Start();else viewport.ScrollToVerticalOffset(wheelTarget);
+                e.Handled=true;
+            };
+            wheelTimer.Tick+=delegate {
+                double remaining=wheelTarget-viewport.VerticalOffset;
+                if(Math.Abs(remaining)<2){wheelTimer.Stop();viewport.ScrollToVerticalOffset(wheelTarget);}
+                else viewport.ScrollToVerticalOffset(viewport.VerticalOffset+remaining*.35);
+            };
+            viewport.PreviewMouseDown+=delegate {wheelTimer.Stop();};viewport.PreviewTouchDown+=delegate {wheelTimer.Stop();};
+            Window.Closed += delegate { wheelTimer.Stop();saveTimer.Stop(); resizeTimer.Stop(); ++renderVersion; Save(); };
+        }
+        void Keys(object sender, KeyEventArgs e) {
+            wheelTimer.Stop();
+            bool control = Keyboard.Modifiers == ModifierKeys.Control;
+            var input=Keyboard.FocusedElement as TextBox;
+            if (control && e.Key==Key.O) PickFile();
+            else if(control && e.Key==Key.D) ToggleMark();
+            else if(control && (e.Key==Key.Add || e.Key==Key.OemPlus)) ChangeZoom(10);
+            else if(control && (e.Key==Key.Subtract || e.Key==Key.OemMinus)) ChangeZoom(-10);
+            else if(control && (e.Key==Key.D0 || e.Key==Key.NumPad0)) SetZoom(0);
+            else if(e.Key==Key.F11) ToggleFullScreen();
+            else if(e.Key==Key.Escape && fullScreen) ToggleFullScreen();
+            // Editable boxes (page number, colors) keep their keys; read-only page text does not.
+            else if (input!=null && !input.IsReadOnly) return;
+            else if(pref.Layout==0 && (e.Key==Key.PageDown || e.Key==Key.PageUp || e.Key==Key.Down || e.Key==Key.Up)) {
+                var v=UI<ScrollViewer>("Viewport");
+                double distance=(e.Key==Key.PageDown || e.Key==Key.PageUp)?v.ViewportHeight*.9:48;
+                v.ScrollToVerticalOffset(v.VerticalOffset+((e.Key==Key.Down || e.Key==Key.PageDown)?distance:-distance));
+            }
+            else if (e.Key==Key.Right || e.Key==Key.PageDown) Go(page+Step);
+            else if (e.Key==Key.Left || e.Key==Key.PageUp) Go(page-Step);
+            else if (e.Key==Key.Home) Go(0);
+            else if (e.Key==Key.End) Go(book.Count-1);
+            else if (e.Key==Key.Escape && settingsOpen) SetPanel(false,false);
+            else return;
+            e.Handled=true;
+        }
+        void SetPanel(bool nav, bool open) {
+            if(nav) navOpen=open; else settingsOpen=open;
+            if(open && (Window.ActualWidth>0?Window.ActualWidth:Window.Width) < 1000) { if(nav) settingsOpen=false; else navOpen=false; }
+            Panels(); QueueRender();
+        }
+        void Panels() {
+            double w=Window.ActualWidth>0?Window.ActualWidth:Window.Width;
+            if(w<1000 && settingsOpen && navOpen) navOpen=false;
+            bool left=navOpen, right=settingsOpen;
+            UI<ColumnDefinition>("NavColumn").Width=new GridLength(left?(w<860?180:219):0);
+            UI<ColumnDefinition>("SettingsColumn").Width=new GridLength(right?(w<860?207:232):0);
+            UI<Border>("Nav").Visibility=left?Visibility.Visible:Visibility.Collapsed;
+            UI<Border>("Settings").Visibility=right?Visibility.Visible:Visibility.Collapsed;
+            UI<Button>("SettingsToggle").Background=right?Brush("Well"):Brushes.Transparent;
+        }
+        public void ToggleFullScreen() {
+            wheelTimer.Stop();
+            fullScreen=!fullScreen;
+            if(fullScreen) {
+                restoreState=Window.WindowState; restoreNav=navOpen; restoreSettings=settingsOpen;
+                navOpen=false; settingsOpen=false;
+                Window.WindowStyle=WindowStyle.None; Window.ResizeMode=ResizeMode.NoResize;
+                // Re-maximizing after the style change makes the window cover the taskbar.
+                if(Window.WindowState==WindowState.Maximized) Window.WindowState=WindowState.Normal;
+                Window.WindowState=WindowState.Maximized;
+            } else {
+                Window.WindowStyle=WindowStyle.SingleBorderWindow; Window.ResizeMode=ResizeMode.CanResize;
+                Window.WindowState=restoreState==WindowState.Minimized?WindowState.Normal:restoreState;
+                navOpen=restoreNav; settingsOpen=restoreSettings;
+            }
+            var chrome=fullScreen?Visibility.Collapsed:Visibility.Visible;
+            UI<RowDefinition>("HeaderRow").Height=new GridLength(fullScreen?0:60);
+            UI<RowDefinition>("StatusRow").Height=new GridLength(fullScreen?0:31);
+            UI<Border>("TopBar").Visibility=chrome; UI<Border>("StatusBar").Visibility=chrome;
+            UI<TextBlock>("FullScreenIcon").Text=fullScreen?"\uE73F":"\uE740";
+            UI<Button>("FullScreenBar").ToolTip=fullScreen?"退出全屏 (Esc / F11)":"全屏阅读 (F11)";
+            AutomationProperties.SetName(UI<Button>("FullScreenBar"),fullScreen?"退出全屏":"全屏阅读");
+            Panels(); QueueRender();
+        }
+        void SaveSoon() { saveTimer.Stop(); saveTimer.Start(); }
+        void Save() {
+            try { pref.Save(); } catch (Exception ex) { UI<TextBlock>("Status").Text="阅读记录保存失败 · "+ex.Message; }
+        }
+        int Step { get { return pref.Layout==2?2:1; } }
+        void PickFile() {
+            var d=new OpenFileDialog { Filter="阅读文档 (*.pdf;*.epub;*.txt)|*.pdf;*.epub;*.txt|PDF (*.pdf)|*.pdf|EPUB (*.epub)|*.epub|文本 (*.txt)|*.txt",Title="打开文档" };
+            if(d.ShowDialog(Window)==true) OpenFromUi(d.FileName);
+        }
+        async void OpenFromUi(string path) { await Load(path); }
+        public async Task<bool> Load(string path) {
+            int request=++openVersion;
+            UI<TextBlock>("Status").Text="正在打开 "+Path.GetFileName(path)+"…";
+            try {
+                var next=await Book.Open(path);
+                if(request!=openVersion) return false;
+                SetBook(next); return true;
+            } catch(Exception ex) {
+                if(request!=openVersion) return false;
+                UpdateStatus();
+                string reason=ex is FileNotFoundException?"文件已移动或删除，请重新选择。":ex.Message;
+                MessageBox.Show(Window,reason,"无法打开文档",MessageBoxButton.OK,MessageBoxImage.Information); return false;
+            }
+        }
+        void SetBook(Book nextBook) {
+            wheelTimer.Stop();strip=null; book=nextBook;
+            record=pref.Recent.FirstOrDefault(h=>String.Equals(h.Path,book.Key,StringComparison.OrdinalIgnoreCase));
+            if(record!=null) pref.Recent.Remove(record); else record=new History { Path=book.Key };
+            record.Title=book.Title; pref.Recent.Insert(0,record);
+            page=pref.Remember?Clamp(record.Page,0,book.Count-1):0; pageOffset=pref.Remember?record.Offset:0; marks=false;
+            record.Marks.RemoveAll(n=>n<0 || n>=book.Count);
+            Window.Title=book.Title+" · 叶读";
+            UI<TextBlock>("DocTitle").Text=book.Title;
+            UI<TextBlock>("SideTitle").Text=book.Title;
+            UI<TextBlock>("BookMeta").Text=book.Type+"  ·  "+book.Count+" 页";
+            var cover=UI<Border>("Cover");
+            cover.Child=book.IsSample?(UIElement)new Botany(true):new TextBlock { Text=book.Type, Foreground=Brushes.White,FontFamily=new FontFamily("Georgia"),FontSize=12,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center };
+            if(pref.Layout!=0)UI<ScrollViewer>("Viewport").ScrollToTop();
+            Panels(); BuildNav(); UpdateView();
+        }
+        void RecentMenu() {
+            var m=new ContextMenu();
+            foreach(var h in pref.Recent.Where(x=>x.Path!="@field-notes").Take(15)) {
+                string path=h.Path; AddMenu(m,h.Title,()=>OpenFromUi(path),path);
+            }
+            if(m.Items.Count>0) m.Items.Add(new Separator());
+            AddMenu(m,"草木观察手记（示例读本）",()=>{++openVersion; SetBook(Book.Sample());},null);
+            ShowMenu(m,"Recent");
+        }
+        void AddMenu(ContextMenu m,string label,Action action,string tip) {
+            var item=new MenuItem {Header=label,ToolTip=tip}; item.Click+=delegate {action();}; m.Items.Add(item);
+        }
+        void ShowMenu(ContextMenu m,string target) { m.PlacementTarget=UI<Button>(target); m.Placement=PlacementMode.Bottom; m.IsOpen=true; }
+        void ZoomOptions(string target) {
+            var m=new ContextMenu();
+            AddMenu(m,"自动 (Ctrl+0)",()=>SetZoom(0),null);
+            AddMenu(m,"适合页宽",()=>SetZoom(-1),null); AddMenu(m,"适合整页",()=>SetZoom(-2),null);
+            m.Items.Add(new Separator());
+            foreach(int z in new[]{50,75,100,125,150,200,300,400}) { int value=z; AddMenu(m,z+"%",()=>SetZoom(value),null); }
+            ShowMenu(m,target);
+        }
+        double lastScale=1;
+        public int ZoomPercent { get { return pref.Zoom>0?pref.Zoom:(int)Math.Round(lastScale*100); } }
+        public void ChangeZoom(int delta) { ChangeZoom(delta,false); }
+        void ChangeZoom(int delta,bool deferred) {
+            // Step from the nearest multiple of 10, like Word, so 87% + 10% gives 90%.
+            int current=ZoomPercent, next=delta>0?(current/10+delta/10)*10:((current+9)/10+delta/10)*10;
+            SetZoom(Clamp(next,MinZoom,MaxZoom),deferred);
+        }
+        void SetZoom(int value) { SetZoom(value,false); }
+        void SetZoom(int value,bool deferred) {
+            pref.Zoom=value;
+            if(!deferred) {UpdateView();return;}
+            // Rapid wheel or slider input: update the readout now and redraw pages once input pauses.
+            if(value>0)lastScale=value/100.0;
+            UpdateStatus(); QueueRender(); SaveSoon();
+        }
+        // The slider puts 100% at its centre: 25–100% on the left half, 100–400% on the right.
+        static int SliderToZoom(double v) {
+            double z=v<=50?MinZoom+(100-MinZoom)*v/50:100+(MaxZoom-100)*(v-50)/50;
+            int n=(int)Math.Round(z);
+            return Math.Abs(n-100)<=3?100:Clamp(n,MinZoom,MaxZoom);
+        }
+        static double ZoomToSlider(int z) {
+            return z<=100?50.0*(z-MinZoom)/(100-MinZoom):50+50.0*(z-100)/(MaxZoom-100);
+        }
+        void UpdateZoom() {
+            int z=Clamp(ZoomPercent,MinZoom,MaxZoom);
+            UI<Button>("ZoomPercent").Content=ZoomPercent+"%";
+            UI<Button>("ZoomMenu").Content=pref.Zoom==0?"自动":pref.Zoom==-1?"适合页宽":pref.Zoom==-2?"适合整页":pref.Zoom+"%";
+            UI<Button>("ZoomIn").IsEnabled=ZoomPercent<MaxZoom; UI<Button>("ZoomOut").IsEnabled=ZoomPercent>MinZoom;
+            var slider=UI<Slider>("ZoomSlider");
+            if(slider.IsMouseCaptureWithin)return;
+            syncingSlider=true; slider.Value=ZoomToSlider(z); syncingSlider=false;
+        }
+        public void Go(int dest) {
+            wheelTimer.Stop();
+            int max=book.Count-1;
+            // On an odd-numbered final spread the Next button stops at its last real page.
+            page=Clamp(dest,0,max); pageOffset=0;
+            if(pref.Remember) {record.Page=page;record.Offset=0;}
+            SyncNav(); UpdateStatus(); SaveSoon();
+            if(strip!=null && pref.Layout==0) {strip.Jump(page,0);return;}
+            Render();
+            if(pref.Layout==0)return;
+            UI<ScrollViewer>("Viewport").ScrollToTop(); UI<ScrollViewer>("Viewport").ScrollToLeftEnd();
+        }
+        void ToggleMark() {
+            if(!record.Marks.Remove(page)) record.Marks.Add(page);
+            if(marks) BuildNav(); UpdateStatus(); SaveSoon();
+        }
+        void BuildNav() {
+            updating=true;
+            var items=new List<NavItem>();
+            if(marks) {
+                foreach(int n in record.Marks.OrderBy(x=>x)) items.Add(new NavItem {Page=n, Number=(n+1).ToString(),Label=book.Pdf!=null?"第 "+(n+1)+" 页":book.Pages[n].Heading});
+            } else {
+                for(int n=0;n<book.Count;n++) {
+                    if(book.Pdf==null && !book.Pages[n].StartsChapter) continue;
+                    items.Add(new NavItem {Page=n, Number=(items.Count+1).ToString("00"), Label=book.Pdf!=null?"第 "+(n+1)+" 页":book.Pages[n].Heading});
+                }
+            }
+            UI<ListBox>("Navigation").ItemsSource=items;
+            UI<TextBlock>("NoMarks").Visibility=marks && items.Count==0?Visibility.Visible:Visibility.Collapsed;
+            UI<Button>("ContentsTab").Background=!marks?Brush("Surface"):Brushes.Transparent;
+            UI<Button>("MarksTab").Background=marks?Brush("Surface"):Brushes.Transparent;
+            updating=false; SyncNav();
+        }
+        void SyncNav() {
+            updating=true;
+            var list=UI<ListBox>("Navigation");
+            var items=(List<NavItem>)list.ItemsSource;
+            var item=marks?items.FirstOrDefault(x=>x.Page==page):items.LastOrDefault(x=>x.Page<=page);
+            list.SelectedItem=item; if(item!=null) list.ScrollIntoView(item);
+            updating=false;
+        }
+        void UpdateStatus() {
+            UI<TextBox>("PageEntry").Text=(page+1).ToString(); UI<TextBlock>("Total").Text="/ "+book.Count;
+            UI<Button>("Back").IsEnabled=page>0; UI<Button>("Next").IsEnabled=page+Step<book.Count;
+            UpdateZoom();
+            UI<Button>("Mark").Background=record.Marks.Contains(page)?Brush("Tint"):Brushes.Transparent;
+            UI<TextBlock>("MarkIcon").Text=record.Marks.Contains(page)?"\uE735":"\uE734";
+            UpdateMeter();
+            UI<TextBlock>("Status").Text=book.Type+"   /   "+(book.Pdf!=null?"第 "+(page+1)+" 页":book.Pages[page].Heading);
+        }
+        void UpdateMeter() {
+            var v=UI<ScrollViewer>("Viewport");
+            double progress=pref.Layout==0?(page+pageOffset)/book.Count:Math.Min(book.Count,page+Step)/(double)book.Count;
+            if(pref.Layout==0 && v.ScrollableHeight>0 && v.VerticalOffset>=v.ScrollableHeight-1)progress=1;
+            UI<TextBlock>("MeterText").Text="阅读进度  "+progress.ToString("P0",CultureInfo.InvariantCulture);
+            UI<Border>("Meter").Width=74*progress;
+        }
+        Button Option(string label,bool active,Action action) {
+            var b=new Button {Content=label,FontSize=12,Margin=new Thickness(1.5,0,1.5,0),Padding=new Thickness(3,6,3,6),Background=active?Brush("Tint"):Brush("Surface"),Foreground=active?Brush("Accent"):Brush("Ink"),BorderBrush=active?Brush("Accent"):Brush("Line")};
+            b.Click+=delegate {action();}; return b;
+        }
+        void SetOptions(string host,string[] names,int selected,Action<int> select) {
+            var panel=UI<UniformGrid>(host); panel.Children.Clear();
+            for(int i=0;i<names.Length;i++) { int n=i; panel.Children.Add(Option(names[n],n==selected,()=>select(n))); }
+        }
+        void Controls() {
+            var panel=UI<UniformGrid>("Themes"); panel.Children.Clear();
+            for(int i=0;i<3;i++) {
+                int t=i;
+                var b=Option(themeNames[i],pref.Theme==i,()=>{pref.Theme=t; ApplyPalette(); Panels(); BuildNav(); UpdateView();});
+                var stack=new StackPanel();
+                var preview=new Border { Background=ColorBrush(Hex(pref.PaperColors[i])??palettes[i][8]),BorderBrush=ColorBrush("#92998A"),BorderThickness=new Thickness(.7),Width=35,Height=25,CornerRadius=new CornerRadius(3),Margin=new Thickness(0,1,0,5) };
+                preview.Child=new TextBlock { Text="Aa", FontFamily=new FontFamily("Georgia"),FontSize=15,Foreground=ColorBrush(Hex(pref.TextColors[i])??palettes[i][1]),HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center };
+                stack.Children.Add(preview);stack.Children.Add(new TextBlock {Text=themeNames[i],HorizontalAlignment=HorizontalAlignment.Center});
+                b.Content=stack; AutomationProperties.SetName(b,themeNames[i]);panel.Children.Add(b);
+            }
+            SetOptions("Layouts",new[]{"连续","单页","双页"},pref.Layout,n=>{
+                pref.Layout=n; strip=null; pageOffset=0;
+                if(n!=0) UI<ScrollViewer>("Viewport").ScrollToTop();
+                UpdateView();
+            });
+            SetOptions("Fonts",new[]{"宋体","黑体"},pref.Serif?0:1,n=>{pref.Serif=n==0;UpdateView();});
+            double[] heights={1.5,1.85,2.2};
+            SetOptions("Spacing",new[]{"紧凑","标准","宽松"},Array.IndexOf(heights,pref.LineHeight),n=>{pref.LineHeight=heights[n];UpdateView();});
+            UI<TextBlock>("SizeValue").Text=pref.FontSize.ToString();
+            UI<Button>("FontDown").IsEnabled=pref.FontSize>13;UI<Button>("FontUp").IsEnabled=pref.FontSize<30;
+            UI<StackPanel>("TextSettings").Visibility=book.Pdf==null?Visibility.Visible:Visibility.Collapsed;
+        }
+        void UpdateView() { wheelTimer.Stop();Controls(); UpdateStatus(); Render(); SaveSoon(); }
+        void QueueRender() { resizeTimer.Stop(); resizeTimer.Start(); }
+        // WPF takes each character from the first font in the list that has it, so the first
+        // family sets the Latin letters and the next ones set the Chinese characters.
+        // Noto Serif SC is used when installed; other PCs fall back to SimSun.
+        // Source Han Serif SC is left out: WPF picks its heavy face, so text turns bold.
+        public const string SerifFonts="Georgia, Noto Serif SC, SimSun";
+        public const string SansFonts="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI";
+        string BodyFont { get { return pref.Serif?SerifFonts:SansFonts; } }
+        TextBlock Text(string value,double size,string color,string font="Microsoft YaHei UI") {
+            return new TextBlock {Text=value,FontFamily=new FontFamily(font),FontSize=size,Foreground=Brush(color),TextWrapping=TextWrapping.Wrap};
+        }
+        // Read-only text box: mouse selection, Ctrl+C / Ctrl+A and a right-click copy menu.
+        TextBox Selectable(string value,double size,string color,string font) {
+            var box=new TextBox {Style=(Style)Window.Resources["PageText"],Text=value,FontFamily=new FontFamily(font),FontSize=size,Foreground=Brush(color)};
+            var menu=new ContextMenu();
+            var copy=new MenuItem {Header="复制",InputGestureText="Ctrl+C"}; copy.Click+=delegate {box.Copy();};
+            var all=new MenuItem {Header="全选本页",InputGestureText="Ctrl+A"}; all.Click+=delegate {box.Focus();box.SelectAll();};
+            menu.Items.Add(copy); menu.Items.Add(all);
+            menu.Opened+=delegate {copy.IsEnabled=box.SelectionLength>0;};
+            box.ContextMenu=menu;
+            // Focusing the box must not make the reading area jump to show the whole page.
+            box.RequestBringIntoView+=(s,e)=>{e.Handled=true;};
+            return box;
+        }
+        Border TextPage(int n) {
+            var part=book.Pages[n];
+            var content=new StackPanel();
+            var header=new DockPanel {LastChildFill=false};
+            var series=Text(book.Title,12,"Muted"); series.FontWeight=FontWeights.Medium;
+            header.Children.Add(series);
+            var folio=Text((n+1).ToString("00")+"  /  "+book.Count.ToString("00"),12,"Muted","Consolas");
+            DockPanel.SetDock(folio,Dock.Right);header.Children.Add(folio);
+            content.Children.Add(header); content.Children.Add(new Border {Background=Brush("Line"),Height=1,Margin=new Thickness(0,12,0,22)});
+            if(book.IsSample) {
+                var chapter=Text("第"+chapterNumbers[n]+"章",13,"Accent");chapter.FontWeight=FontWeights.DemiBold;content.Children.Add(chapter);
+            }
+            // A long chapter spans several pages; only its first page shows the chapter title.
+            if(part.StartsChapter) {
+                var title=Selectable(part.Heading,book.IsSample?36:29,"PageInk",BodyFont); title.FontWeight=FontWeights.Bold;
+                title.Margin=new Thickness(0,8,0,19); content.Children.Add(title);
+            }
+            if(book.IsSample && n==0) {
+                content.Children.Add(new Border {Child=new Botany(false,pref.Theme==2),Height=173,ClipToBounds=true});
+                var caption=Text("图 1   银杏叶片的扇形轮廓与分叉叶脉",11,"Muted"); caption.Margin=new Thickness(0,7,0,16);
+                content.Children.Add(caption);
+            }
+            var body=Selectable(part.Body,pref.FontSize,"PageInk",BodyFont);
+            TextBlock.SetLineHeight(body,pref.FontSize*pref.LineHeight);TextBlock.SetLineStackingStrategy(body,LineStackingStrategy.BlockLineHeight);
+            content.Children.Add(body);
+            var paper=new Border { Width=640,MinHeight=560,Padding=new Thickness(42,29,42,37),Child=content,VerticalAlignment=VerticalAlignment.Top,
+                Background=Brush("Paper"),BorderBrush=Brush("Line"),BorderThickness=new Thickness(1) };
+            return paper;
+        }
+        void Render() {
+            if(book==null)return;
+            var viewer=UI<ScrollViewer>("Viewport");
+            double available=viewer.ActualWidth-52;
+            if(available<100 || viewer.ActualHeight<80)return;
+            int version=++renderVersion;
+            // Keep the horizontal centre of view across zoom changes; content that fitted stays centred.
+            // Applied in ScrollChanged once the new page width is laid out.
+            hCentre=viewer.ExtentWidth>viewer.ViewportWidth?(viewer.HorizontalOffset+viewer.ViewportWidth/2)/viewer.ExtentWidth:.5;
+            var host=UI<StackPanel>("Pages");
+            int step=Step;
+            double col=Math.Max(100,(available-(step-1)*12)/step);
+            strip=null; host.Children.Clear();
+            Func<int,FrameworkElement> make=n=>MakePage(n,col,viewer.ActualHeight,version);
+            if(pref.Layout==0) {
+                var current=new PageStrip(book.Count,col,viewer,make,(n,offset)=>{
+                    bool changed=page!=n;
+                    page=n;pageOffset=offset;
+                    if(pref.Remember) {record.Page=n;record.Offset=offset;SaveSoon();}
+                    if(changed) {SyncNav();UpdateStatus();} else UpdateMeter();
+                });
+                host.Children.Add(current);strip=current;
+                current.Jump(page,pageOffset);
+            } else {
+                for(int n=page;n<Math.Min(page+step,book.Count);n++) {
+                    var p=make(n);
+                    if(n>page)p.Margin=new Thickness(12,0,0,0);
+                    host.Children.Add(p);
+                }
+            }
+            UpdateZoom();
+        }
+        FrameworkElement MakePage(int n,double column,double height,int version) {
+            FrameworkElement paper;
+            if(book.Pdf==null) paper=TextPage(n);
+            else {
+                double w,h;
+                using(var source=book.Pdf.GetPage((uint)n)) {w=Math.Max(1,source.Size.Width);h=Math.Max(1,source.Size.Height);}
+                var holder=new Border {Width=w,Height=h,Background=Brush("Paper"),VerticalAlignment=VerticalAlignment.Top};
+                double scale=Scale(w,h,column,height);
+                var sourceVisual=PresentationSource.FromVisual(Window);
+                double dpi=sourceVisual==null?1:sourceVisual.CompositionTarget.TransformToDevice.M11;
+                var current=book;
+                int theme=pref.Theme;
+                int pixels=(int)Math.Ceiling(Math.Min(4096,w*scale*dpi));
+                Window.Dispatcher.BeginInvoke(new Action(()=>FillPdf(holder,current,n,pixels,theme,version)),DispatcherPriority.Background);
+                paper=holder;
+            }
+            paper.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+            double factor=Scale(paper.DesiredSize.Width,paper.DesiredSize.Height,column,height);
+            if(n==page)lastScale=factor;
+            paper.LayoutTransform=new ScaleTransform(factor,factor);
+            return paper;
+        }
+        async void FillPdf(Border holder,Book current,int n,int pixels,int theme,int version) {
+            await renderSlots.WaitAsync();
+            try {
+                if(version!=renderVersion || holder.Parent==null)return;
+                var bitmap=await current.RenderPdf(n,pixels);
+                if(version!=renderVersion || holder.Parent==null)return;
+                var ink=((SolidColorBrush)Brush("PageInk")).Color;
+                var paper=((SolidColorBrush)Brush("Paper")).Color;
+                var tinted=await Task.Run(()=>TintPdf(bitmap,theme,ink,paper));
+                if(version==renderVersion && holder.Parent!=null)holder.Child=new Image {Source=tinted,Stretch=Stretch.Fill};
+            } catch(Exception ex) {
+                if(version==renderVersion)holder.Child=Text("此页无法显示。"+ex.Message,14,"Ink");
+            } finally {renderSlots.Release();}
+        }
+        double Scale(double w,double h,double col,double height) {
+            if(pref.Zoom==-2)return Math.Max(.02,Math.Min(col/w,(height-42)/h));
+            if(pref.Zoom==-1)return Math.Max(.02,col/w);
+            if(pref.Zoom==0)return book.Pdf==null?Math.Min(1.1,col/w):col/w;
+            return pref.Zoom/100.0;
+        }
+        static BitmapSource TintPdf(BitmapSource src,int theme,Color ink,Color paper) {
+            // Map grayscale endpoints to the same ink and paper used for reflowable text.
+            // The daytime filters retain colors in diagrams and photographs.
+            byte[] inks={ink.B,ink.G,ink.R},papers={paper.B,paper.G,paper.R};
+            var lut=new byte[3][];
+            for(int c=0;c<3;c++) {
+                lut[c]=new byte[256];
+                for(int v=0;v<256;v++)lut[c][v]=(byte)(inks[c]+(papers[c]-inks[c])*v/255);
+            }
+            var pixels=new FormatConvertedBitmap(src,PixelFormats.Bgra32,null,0);
+            int stride=pixels.PixelWidth*4;byte[] data=new byte[stride*pixels.PixelHeight];pixels.CopyPixels(data,stride,0);
+            for(int i=0;i<data.Length;i+=4) {
+                if(theme==2) {
+                    int lum=(data[i]*19+data[i+1]*183+data[i+2]*54)>>8;
+                    for(int c=0;c<3;c++)data[i+c]=lut[c][lum];
+                } else {for(int c=0;c<3;c++)data[i+c]=lut[c][data[i+c]];}
+            }
+            var result=BitmapSource.Create(pixels.PixelWidth,pixels.PixelHeight,96,96,PixelFormats.Bgra32,null,data,stride);
+            result.Freeze();return result;
+        }
+    }
+    public static class Program {
+        public static Reader Startup(string[] args,Preferences preferences) {
+            var last=preferences.Recent.FirstOrDefault();
+            string initial=args.Length>0?Path.GetFullPath(args[0]):(preferences.Remember && last!=null && File.Exists(last.Path)?last.Path:null);
+            var reader=new Reader(preferences);
+            if(initial!=null) {
+                RoutedEventHandler open=null;
+                open=async delegate {reader.Window.Loaded-=open;await reader.Load(initial);};
+                reader.Window.Loaded+=open;
+            }
+            return reader;
+        }
+        [STAThread] public static void Main(string[] args) {
+            var app=new Application();var reader=Startup(args,Preferences.Read());
+            app.Run(reader.Window);
+        }
+    }
+}
