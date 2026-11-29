@@ -40,6 +40,9 @@ namespace LeafReader {
         public const int MinZoom = 25, MaxZoom = 400;
         int zoomWheel;
         bool fullScreen, restoreNav, restoreSettings, syncingSlider;
+        // Navigation width limits while dragging its edge; narrower than NavHide hides the panel.
+        public const double NavMin = 160, NavMax = 520, NavHide = 100;
+        double navDragStart;
         WindowState restoreState;
         double hCentre=-1;
         public bool IsFullScreen { get { return fullScreen; } }
@@ -62,6 +65,7 @@ namespace LeafReader {
             pref.FontSize = Clamp(pref.FontSize,13,30);
             if (pref.Zoom < -2 || pref.Zoom > 0) pref.Zoom = Clamp(pref.Zoom,MinZoom,MaxZoom);
             if (!(pref.LineHeight >= 1.35 && pref.LineHeight <= 2.4)) pref.LineHeight = 1.85;
+            if (!(pref.NavWidth >= NavMin && pref.NavWidth <= NavMax)) pref.NavWidth = 0;
             ApplyPalette(); Wire(); SetBook(Book.Sample());
         }
         public T UI<T>(string name) where T : class { return (T)Window.FindName(name); }
@@ -99,6 +103,10 @@ namespace LeafReader {
             };
             Click("Open", PickFile); Click("Recent", RecentMenu); Click("SettingsToggle", () => SetPanel(false,!settingsOpen));
             Click("CloseSettings", () => SetPanel(false,false)); Click("NavToggle", () => SetPanel(true,!navOpen));
+            var splitter=UI<Thumb>("NavSplitter");
+            splitter.DragStarted += delegate { navDragStart=pref.NavWidth; };
+            splitter.DragDelta += delegate { ResizeNav(Mouse.GetPosition(UI<Grid>("Body")).X); };
+            splitter.DragCompleted += delegate { EndNavResize(); };
             Click("ContentsTab", () => { marks=false; BuildNav(); }); Click("MarksTab", () => { marks=true; BuildNav(); });
             Click("Back", () => Go(page-Step)); Click("Next", () => Go(page+Step)); Click("Mark", ToggleMark);
             Click("ZoomIn", () => ChangeZoom(10)); Click("ZoomOut", () => ChangeZoom(-10));
@@ -204,12 +212,32 @@ namespace LeafReader {
             if(open && (Window.ActualWidth>0?Window.ActualWidth:Window.Width) < 1000) { if(nav) settingsOpen=false; else navOpen=false; }
             Panels(); QueueRender();
         }
+        double WindowWidth { get { return Window.ActualWidth>0?Window.ActualWidth:Window.Width; } }
+        // Widest the navigation may grow while leaving room to read.
+        double NavLimit(double w) { return Math.Max(NavMin,Math.Min(NavMax,w-(settingsOpen?(w<860?207:232):0)-360)); }
+        public double NavWidth { get { return navOpen?UI<ColumnDefinition>("NavColumn").Width.Value:0; } }
+        // Called while dragging the navigation edge; width is the pointer's distance from the window's left edge.
+        public void ResizeNav(double width) {
+            if(width<NavHide) {
+                if(navOpen) {navOpen=false; Panels();}
+                return;
+            }
+            pref.NavWidth=Math.Max(NavMin,Math.Min(NavLimit(WindowWidth),width));
+            if(navOpen) Panels(); else SetPanel(true,true);
+        }
+        public void EndNavResize() {
+            // Dragged closed: keep the earlier width for when the panel is shown again.
+            if(!navOpen) pref.NavWidth=navDragStart;
+            QueueRender(); SaveSoon();
+        }
         void Panels() {
-            double w=Window.ActualWidth>0?Window.ActualWidth:Window.Width;
+            double w=WindowWidth;
             if(w<1000 && settingsOpen && navOpen) navOpen=false;
             bool left=navOpen, right=settingsOpen;
-            UI<ColumnDefinition>("NavColumn").Width=new GridLength(left?(w<860?180:219):0);
+            double navWidth=Math.Min(NavLimit(w),pref.NavWidth>0?pref.NavWidth:(w<860?180:219));
+            UI<ColumnDefinition>("NavColumn").Width=new GridLength(left?navWidth:0);
             UI<ColumnDefinition>("SettingsColumn").Width=new GridLength(right?(w<860?207:232):0);
+            UI<Thumb>("NavSplitter").Visibility=fullScreen?Visibility.Collapsed:Visibility.Visible;
             UI<Border>("Nav").Visibility=left?Visibility.Visible:Visibility.Collapsed;
             UI<Border>("Settings").Visibility=right?Visibility.Visible:Visibility.Collapsed;
             UI<Button>("SettingsToggle").Background=right?Brush("Well"):Brushes.Transparent;

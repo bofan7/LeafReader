@@ -91,7 +91,7 @@
     </StackPanel>
    </Grid>
   </Border>
-  <Grid Grid.Row="1">
+  <Grid x:Name="Body" Grid.Row="1">
    <Grid.ColumnDefinitions><ColumnDefinition x:Name="NavColumn" Width="223"/><ColumnDefinition/><ColumnDefinition x:Name="SettingsColumn" Width="238"/></Grid.ColumnDefinitions>
    <Border x:Name="Nav" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0" Padding="16,23,16,12">
     <DockPanel LastChildFill="True">
@@ -156,6 +156,16 @@
      </WrapPanel>
     </Border>
    </Grid>
+   <!-- Drag handle on the navigation edge. It sits in the reading column so it stays reachable when the navigation is hidden. -->
+   <Thumb x:Name="NavSplitter" Grid.Column="1" Width="8" Margin="-3,0,0,0" HorizontalAlignment="Left" Cursor="SizeWE" Focusable="False" AutomationProperties.Name="拖动调整目录宽度">
+    <Thumb.Template><ControlTemplate TargetType="Thumb">
+     <Border Background="Transparent"><Border x:Name="Grip" Width="2" Margin="0,0,3,0" HorizontalAlignment="Center" Background="{DynamicResource Accent}" Opacity="0"/></Border>
+     <ControlTemplate.Triggers>
+      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Grip" Property="Opacity" Value=".55"/></Trigger>
+      <Trigger Property="IsDragging" Value="True"><Setter TargetName="Grip" Property="Opacity" Value="1"/></Trigger>
+     </ControlTemplate.Triggers>
+    </ControlTemplate></Thumb.Template>
+   </Thumb>
    <Border x:Name="Settings" Grid.Column="2" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1,0,0,0">
     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel Margin="19,19,19,16">
      <DockPanel Margin="0,0,0,23"><Button x:Name="CloseSettings" DockPanel.Dock="Right" Padding="6" ToolTip="收起设置" AutomationProperties.Name="收起设置"><TextBlock Style="{StaticResource Glyph}" FontSize="13" Text="&#xE711;"/></Button><TextBlock Text="阅读设置" FontSize="17" FontWeight="DemiBold" VerticalAlignment="Center"/></DockPanel>

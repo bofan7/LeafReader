@@ -149,6 +149,24 @@ class Smoke {
         Check(!r.IsFullScreen && r.Window.WindowStyle==WindowStyle.SingleBorderWindow && r.UI<Border>("TopBar").Visibility==Visibility.Visible
             && (r.UI<Border>("Settings").Visibility==Visibility.Visible)==settingsShown,"leaving full screen restores layout");
         r.Window.WindowState=WindowState.Normal;
+        // Dragging the navigation edge
+        r.UI<Thumb>("NavSplitter").RaiseEvent(new DragStartedEventArgs(0,0));
+        r.ResizeNav(300);r.EndNavResize();Layout(root,1320,775);
+        Check(r.UI<Border>("Nav").ActualWidth==300 && prefs.NavWidth==300,"drag widens navigation");
+        r.ResizeNav(50);Layout(root,1320,775);
+        Check(r.UI<Border>("Nav").Visibility==Visibility.Collapsed && r.NavWidth==0,"drag past the edge hides navigation");
+        r.ResizeNav(130);Layout(root,1320,775);
+        Check(r.UI<Border>("Nav").Visibility==Visibility.Visible && r.NavWidth==Reader.NavMin,"drag back out shows navigation at minimum width");
+        r.ResizeNav(5000);Check(r.NavWidth==Reader.NavMax,"navigation width clamps at maximum");
+        r.ResizeNav(240);r.EndNavResize();
+        r.UI<Thumb>("NavSplitter").RaiseEvent(new DragStartedEventArgs(0,0));
+        r.ResizeNav(20);r.EndNavResize();Layout(root,1320,775);
+        Check(r.NavWidth==0 && r.UI<Border>("Nav").Visibility==Visibility.Collapsed,"drag ending hidden leaves navigation hidden");
+        Fire(r.UI<Button>("NavToggle"));Layout(root,1320,775);
+        Check(r.NavWidth==240,"toggle restores the width from before hiding");
+        r.ResizeNav(260);r.EndNavResize();
+        for(int i=0;i<60 && Preferences.Read(dir).NavWidth!=260;i++)await Task.Delay(50);
+        Check(Preferences.Read(dir).NavWidth==260,"navigation width is saved");
         Fire(r.UI<Button>("Mark")); Fire(r.UI<Button>("MarksTab"));
         Check(r.UI<ListBox>("Navigation").Items.Count==1,"bookmark under cursor page");
         r.Go(0);Fire(r.UI<Button>("ContentsTab"));

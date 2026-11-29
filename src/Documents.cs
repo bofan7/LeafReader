@@ -164,6 +164,7 @@ namespace LeafReader {
         public int Theme, Zoom, FontSize = 18, Layout;
         public bool Serif = true, Remember = true;
         public double LineHeight = 1.85;
+        public double NavWidth; // 0 = default width for the window size
         public List<History> Recent = new List<History>();
         [XmlIgnore] public string DirectoryPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LeafReader");
         public static Preferences Read(string directory = null) {
