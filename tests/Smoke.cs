@@ -55,7 +55,47 @@ class Smoke {
         var png=new PngBitmapEncoder(); png.Frames.Add(BitmapFrame.Create(b));
         using(var f=File.Create(path))png.Save(f);
     }
+    static string Long(string s) { return string.Concat(Enumerable.Repeat(s,40)); }
+    static string Headings(string text) { return string.Join(" | ",Chapters.Split(text,"书名").Select(c=>c.Heading)); }
+    static void ChapterChecks() {
+        string[][] yes={
+            new[]{"第一章 天色","第一章 天色"},new[]{"第12章：雨后","第12章：雨后"},new[]{"第 3 章 风","第 3 章 风"},
+            new[]{"第一百二十三章","第一百二十三章"},new[]{"第壹章 起","第壹章 起"},new[]{"第十二回 宝玉","第十二回 宝玉"},
+            new[]{"第二卷 风起","第二卷 风起"},new[]{"第一部分 总论","第一部分 总论"},new[]{"第三节","第三节"},
+            new[]{"第１２章 全角","第１２章 全角"},new[]{"第一章天色","第一章天色"},new[]{"第二卷 风起 第一章 少年","第二卷 风起 第一章 少年"},
+            new[]{"　　第五章　归来","第五章 归来"},new[]{"【第六章】夜行","第六章 夜行"},new[]{"===第七章 风===","第七章 风"},
+            new[]{"★ 第八章 ★","第八章"},new[]{"\uFEFF第一章 开头","第一章 开头"},
+            new[]{"卷三 江湖","卷三 江湖"},new[]{"上卷","上卷"},new[]{"序章 少年","序章 少年"},new[]{"楔子","楔子"},
+            new[]{"番外一 春","番外一 春"},new[]{"后记","后记"},new[]{"尾声","尾声"},new[]{"目 录","目 录"},
+            new[]{"Chapter 1","Chapter 1"},new[]{"CHAPTER 12: The End","CHAPTER 12: The End"},new[]{"Chapter Twenty-One","Chapter Twenty-One"},
+            new[]{"Chapter 3 The Storm","Chapter 3 The Storm"},new[]{"Part IV","Part IV"},new[]{"Book One","Book One"},
+            new[]{"Prologue","Prologue"},new[]{"Epilogue: Home","Epilogue: Home"}};
+        foreach(var c in yes)Check(Chapters.Heading(c[0])==c[1],"heading "+c[0].Trim()+" -> "+Chapters.Heading(c[0]));
+        string[] no={"第二天他醒了。","第一次见面，她笑了","第三回合下来，他已经喘不过气","第一章写得很好，我觉得",
+            "前言不搭后语","后记得他说过的话","序号：1","上部分是红色","chapter 3 explains this","Part of the problem",
+            "Book I was reading","Introduction to algorithms","第一章 "+new string('长',70),"一、准备材料","1. 打开文件"};
+        foreach(var s in no)Check(Chapters.Heading(s)==null,"not a heading: "+s);
+
+        Check(Headings("一\n"+Long("风吹过。")+"\n二\n"+Long("雨落下。")+"\n三\n"+Long("天晴了。"))=="一 | 二 | 三",
+            "bare Chinese numbers in order become chapters");
+        Check(Headings("001 初遇\n"+Long("风吹过。")+"\n002 重逢\n"+Long("雨落下。")+"\n003 离别\n"+Long("天晴了。"))=="001 初遇 | 002 重逢 | 003 离别",
+            "zero-padded numbered chapters");
+        Check(Headings("开头"+Long("字。")+"\n1. 打开\n2. 关闭\n3. 退出\n"+Long("字。"))=="书名","short numbered list stays in the text");
+        Check(Headings("一、甲\n"+Long("风吹过。")+"\n三、乙\n"+Long("风吹过。")+"\n一、丙\n"+Long("风吹过。")+"\n二、丁\n"+Long("风吹过。"))=="书名",
+            "numbering that keeps restarting is not chapters");
+        Check(Headings("第一章 开始\n"+Long("字。")+"\n一、甲\n短\n二、乙\n短\n三、丙\n短")=="第一章 开始","sections inside a chapter stay in the text");
+        var toc=Chapters.Split("书名\n目录\n第一章 甲\n第二章 乙\n\n第三章 丙\n第一章 甲\n正文甲\n第二章 乙\n正文乙\n第三章 丙\n正文丙","书名");
+        Check(toc.Count==5 && toc[1].Heading=="目录" && toc[1].Body=="第一章 甲\n第二章 乙\n第三章 丙" && toc[2].Body=="正文甲",
+            "table of contents folded into one page: "+string.Join(" | ",toc.Select(c=>c.Heading)));
+        var volume=Chapters.Split("第一卷 风起\n第一章 少年\n正文","书名");
+        Check(volume.Count==2 && volume[0].Heading=="第一卷 风起" && volume[0].Body=="" && volume[1].Body=="正文","volume title page");
+        var twice=Chapters.Split("第一章 天色\n\n第一章 天色\n正文","书名");
+        Check(twice.Count==1 && twice[0].Body=="正文","heading repeated on the next line is kept once");
+        var front=Chapters.Split("作者：某人\n第一章 甲\n正文","书名");
+        Check(front.Count==2 && front[0].Heading=="书名" && !front[0].Detected && front[1].Detected,"text before the first chapter");
+    }
     static async Task Run(string[] args) {
+        ChapterChecks();
         var dir=Path.Combine(Path.GetTempPath(),"LeafReader-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         Fixtures(dir);var prefs=Preferences.Read(dir);

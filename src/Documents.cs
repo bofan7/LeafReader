@@ -54,14 +54,11 @@ namespace LeafReader {
             try {
                 using (var reader = new StreamReader(new MemoryStream(bytes), new UTF8Encoding(false, true), true)) content = reader.ReadToEnd();
             } catch (DecoderFallbackException) { content = Encoding.GetEncoding(936).GetString(bytes); }
-            var heading = Title;
-            var block = new StringBuilder();
-            foreach (var line in content.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n')) {
-                if (line.Length <= 70 && Regex.IsMatch(line.Trim(), @"^(第[一二三四五六七八九十百千万零〇两\d]+[章节回卷部]|Chapter\s+\d+)", RegexOptions.IgnoreCase)) {
-                    AddText(heading, block.ToString()); block.Clear(); heading = line.Trim();
-                } else { block.AppendLine(line); }
+            foreach (var chapter in Chapters.Split(content, Title)) {
+                // A heading with no text of its own (such as a volume title) still gets a page and a contents entry.
+                if (chapter.Body.Length == 0) Pages.Add(new LeafPage(chapter.Heading, ""));
+                else AddText(chapter.Heading, chapter.Body);
             }
-            AddText(heading, block.ToString());
         }
         void AddText(string heading, string text) {
             text = text.Replace("\r", "").Trim();
