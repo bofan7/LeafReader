@@ -43,6 +43,8 @@ namespace LeafReader {
         // Navigation width limits while dragging its edge; narrower than NavHide hides the panel.
         public const double NavMin = 160, NavMax = 520, NavHide = 100;
         double navDragStart;
+        // Contents list scroll per wheel line, in pixels. One mouse notch (3 lines by default) moves just over one entry.
+        public const double NavWheelLine = 16;
         WindowState restoreState;
         double hCentre=-1;
         public bool IsFullScreen { get { return fullScreen; } }
@@ -130,6 +132,17 @@ namespace LeafReader {
             UI<ListBox>("Navigation").SelectionChanged += delegate {
                 var selected=UI<ListBox>("Navigation").SelectedItem as NavItem;
                 if (!updating && selected!=null) Go(selected.Page);
+            };
+            // WPF scrolls a list by a fixed amount per wheel event whatever its size, so a touchpad's many
+            // small events race through the contents. Scroll in proportion to the wheel distance instead.
+            UI<ListBox>("Navigation").PreviewMouseWheel += (s,e) => {
+                var list=(ListBox)s;
+                var scroller=list.Template.FindName("ScrollViewer",list) as ScrollViewer ?? Child<ScrollViewer>(list);
+                if(scroller==null || Keyboard.Modifiers!=ModifierKeys.None) return;
+                int lines=SystemParameters.WheelScrollLines;
+                double step=lines<0?scroller.ViewportHeight*.9:lines*NavWheelLine;
+                scroller.ScrollToVerticalOffset(scroller.VerticalOffset-step*e.Delta/120.0);
+                e.Handled=true;
             };
             UI<TextBox>("PageEntry").KeyDown += (s,e) => {
                 if (e.Key == Key.Enter) {
@@ -393,6 +406,14 @@ namespace LeafReader {
             UI<Button>("ContentsTab").Background=!marks?Brush("Surface"):Brushes.Transparent;
             UI<Button>("MarksTab").Background=marks?Brush("Surface"):Brushes.Transparent;
             updating=false; SyncNav();
+        }
+        static T Child<T>(DependencyObject d) where T:DependencyObject {
+            for(int i=0;i<VisualTreeHelper.GetChildrenCount(d);i++) {
+                var c=VisualTreeHelper.GetChild(d,i);
+                var found=c as T ?? Child<T>(c);
+                if(found!=null) return found;
+            }
+            return null;
         }
         void SyncNav() {
             updating=true;

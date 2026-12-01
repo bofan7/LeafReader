@@ -243,6 +243,20 @@ class Smoke {
             .Where(t=>t.FontWeight==FontWeights.Bold).Select(t=>t.Text).ToList();
         Check(titles.Count==titles.Distinct().Count() && titles.Count<((Canvas)pages.Children[0]).Children.Count,
             "chapter title only on its first page: "+string.Join(" | ",titles));
+        // Contents list scrolls in proportion to the wheel distance
+        File.WriteAllText(Path.Combine(dir,"many.txt"),string.Concat(Enumerable.Range(1,80).Select(i=>"第"+i+"章 标题\n正文。\n")),Encoding.UTF8);
+        await r.Load(Path.Combine(dir,"many.txt"));Layout(root,1320,775);
+        var nav=r.UI<ListBox>("Navigation");Func<DependencyObject,ScrollViewer> findView=null;findView=d=>{for(int i=0;i<VisualTreeHelper.GetChildrenCount(d);i++){var c=VisualTreeHelper.GetChild(d,i);var v=c as ScrollViewer??findView(c);if(v!=null)return v;}return null;};var navView=findView(nav);
+        Func<int,double> spin=delta=>{
+            double before=navView.VerticalOffset;
+            var e=new System.Windows.Input.MouseWheelEventArgs(System.Windows.Input.Mouse.PrimaryDevice,Environment.TickCount,delta);
+            e.RoutedEvent=UIElement.PreviewMouseWheelEvent;nav.RaiseEvent(e);Layout(root,1320,775);
+            return navView.VerticalOffset-before;
+        };
+        double notch=spin(-120),nudge=spin(-12);
+        int wheelLines=SystemParameters.WheelScrollLines;
+        Check(navView.ScrollableHeight>notch*2 && (wheelLines<0 || Math.Abs(notch-wheelLines*Reader.NavWheelLine)<.5)
+            && Math.Abs(nudge-notch/10)<.5,"contents list wheel scroll is proportional: "+notch+" / "+nudge);
         Fire(r.UI<Button>("NavToggle"));Fire(r.UI<Button>("CloseSettings"));
         Layout(root,660,480);await Task.Delay(260);Layout(root,660,480);
         Check(view.ViewportWidth>500 && view.ScrollableWidth<2,"compact window fits text without horizontal scrolling");

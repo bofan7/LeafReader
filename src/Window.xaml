@@ -112,7 +112,7 @@
       <Button x:Name="Recent" HorizontalContentAlignment="Left"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE81C;"/><TextBlock Text="最近打开" Margin="10,0,0,0"/></StackPanel></Button>
      </StackPanel>
      <Grid Margin="0,15,0,0">
-      <ListBox x:Name="Navigation" Background="Transparent" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling" KeyboardNavigation.TabNavigation="Continue">
+      <ListBox x:Name="Navigation" Background="Transparent" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling" VirtualizingPanel.ScrollUnit="Pixel" KeyboardNavigation.TabNavigation="Continue">
        <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem">
         <Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Padding" Value="9,9"/><Setter Property="Margin" Value="0,2"/>
         <Setter Property="Cursor" Value="Hand"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
