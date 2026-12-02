@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -257,9 +258,65 @@ class Smoke {
         int wheelLines=SystemParameters.WheelScrollLines;
         Check(navView.ScrollableHeight>notch*2 && (wheelLines<0 || Math.Abs(notch-wheelLines*Reader.NavWheelLine)<.5)
             && Math.Abs(nudge-notch/10)<.5,"contents list wheel scroll is proportional: "+notch+" / "+nudge);
+        // Search (Ctrl+F)
+        var manyBook=await Book.Open(Path.Combine(dir,"many.txt"));
+        var found=manyBook.Find("第50章",100);
+        Check(found.Count==1 && found[0].Page==49 && found[0].InHeading && found[0].Start==0,"search finds a chapter title");
+        Check(manyBook.Find("标题",100).Count==80 && manyBook.Find("正文",10).Count==10 && manyBook.Find("",10).Count==0
+            && Book.Sample().Find("银杏",100).Count>0 && txt.Find("天色",100).Count==1,"search counts, limit and empty term");
+        Check(Book.Sample().Find("ABC",9).Count==0 && pdf.Find("a",9).Count==0,"no matches and PDF");
+        File.WriteAllText(Path.Combine(dir,"case.txt"),"Chapter 1\nThe Leaf and the leaf.\n",Encoding.UTF8);
+        Check((await Book.Open(Path.Combine(dir,"case.txt"))).Find("LEAF",9).Count==2,"search ignores letter case");
+        var searchBox=r.UI<TextBox>("SearchBox");var searchCount=r.UI<TextBlock>("SearchCount");
+        Func<string,Task> waitCount=async prefix=>{for(int i=0;i<100 && !searchCount.Text.StartsWith(prefix);i++){await Task.Delay(30);Layout(root,1320,775);}};
+        r.Go(0);r.OpenSearch();Layout(root,1320,775);
+        Check(r.SearchOpen && r.UI<Border>("SearchBar").ActualWidth>0,"Ctrl+F opens the search bar");
+        searchBox.Text="第50章";await waitCount("1 / 1");
+        Func<IEnumerable<TextBox>> pageBoxes=()=>pages.Children.OfType<FrameworkElement>().SelectMany(p=>Descendants(p)).OfType<TextBox>();
+        // The text box holding the current match, and the matched text.
+        Func<TextBox> selectedBox=()=>pageBoxes().FirstOrDefault(t=>MatchMarks.Of(t)!=null && MatchMarks.Of(t).Current>=0);
+        Func<TextBox,string> marked=b=>b.Text.Substring(MatchMarks.Of(b).Current,MatchMarks.Of(b).Length);
+        var hitBox=selectedBox();
+        Check(searchCount.Text=="1 / 1" && r.UI<TextBox>("PageEntry").Text=="50" && hitBox!=null && marked(hitBox)=="第50章",
+            "typing jumps to and highlights the match: "+searchCount.Text+" page "+r.UI<TextBox>("PageEntry").Text);
+        var hitRect=hitBox.TransformToAncestor(view).TransformBounds(hitBox.GetRectFromCharacterIndex(MatchMarks.Of(hitBox).Current));
+        Check(hitRect.Top>=0 && hitRect.Bottom<=view.ViewportHeight,"match is scrolled into view: "+hitRect.Top);
+        searchBox.Text="标题";await waitCount("50 / 80");
+        Check(searchCount.Text=="50 / 80","new term starts from the reading position: "+searchCount.Text);
+        // Page index holding the highlighted match, if it is on screen.
+        Func<int> hitPage=()=>{
+            var b=selectedBox(); if(b==null)return -1;
+            var paper=((Canvas)pages.Children[0]).Children.OfType<FrameworkElement>().First(p=>Descendants(p).Contains(b));
+            var at=b.TransformToAncestor(view).TransformBounds(b.GetRectFromCharacterIndex(MatchMarks.Of(b).Current));
+            return at.Top>=0 && at.Bottom<=view.ViewportHeight && marked(b)=="标题"?(int)paper.Tag:-2;
+        };
+        await Task.Delay(50);
+        var others=pageBoxes().Where(b=>MatchMarks.Of(b)!=null && MatchMarks.Of(b).Current<0).ToList();
+        Check(others.Count>=1 && others.All(b=>MatchMarks.Of(b).Starts.Count==1 && b.Text.Substring(MatchMarks.Of(b).Starts[0],2)=="标题"),
+            "other matches on screen are marked too: "+others.Count);
+        r.FindNext(1);Layout(root,1320,775);
+        Check(searchCount.Text=="51 / 80" && hitPage()==50,"next match: "+searchCount.Text+" on page index "+hitPage());
+        for(int i=0;i<30;i++)r.FindNext(1);
+        Layout(root,1320,775);
+        Check(searchCount.Text=="1 / 80" && hitPage()==0 && r.UI<TextBox>("PageEntry").Text=="1","search wraps past the end: "+searchCount.Text+" "+hitPage());
+        r.FindNext(-1);Layout(root,1320,775);
+        Check(searchCount.Text=="80 / 80" && hitPage()==79,"previous wraps to the last match: "+hitPage());
+        searchBox.Text="找不到的词";await waitCount("无结果");
+        Check(searchCount.Text=="无结果" && !r.UI<Button>("SearchNext").IsEnabled,"no match message");
+        searchBox.Text="第3章";await waitCount("1 /");
+        Fire((Button)r.UI<UniformGrid>("Layouts").Children[1]);Layout(root,1320,775);await Task.Delay(50);
+        Check(r.UI<TextBox>("PageEntry").Text=="3" && selectedBox()!=null && marked(selectedBox())=="第3章","search in single-page layout keeps the highlight after re-rendering");
+        Fire((Button)r.UI<UniformGrid>("Layouts").Children[0]);Layout(root,1320,775);
+        r.CloseSearch();Layout(root,1320,775);
+        Check(!r.SearchOpen && pageBoxes().All(b=>MatchMarks.Of(b)==null),"closing search clears the highlight");
         Fire(r.UI<Button>("NavToggle"));Fire(r.UI<Button>("CloseSettings"));
         Layout(root,660,480);await Task.Delay(260);Layout(root,660,480);
         Check(view.ViewportWidth>500 && view.ScrollableWidth<2,"compact window fits text without horizontal scrolling");
+        // Keyboard focus needs a window on screen.
+        var shown=new Reader(Preferences.Read(dir));shown.Window.Show();await Task.Delay(200);
+        shown.OpenSearch();await Task.Delay(50);
+        Check(shown.UI<TextBox>("SearchBox").IsKeyboardFocused,"search box takes the cursor when opened");
+        shown.Window.Close();
     }
     [STAThread] static int Main(string[] args) {
         var app=new Application { ShutdownMode=ShutdownMode.OnExplicitShutdown };

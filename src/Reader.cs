@@ -47,6 +47,13 @@ namespace LeafReader {
         public const double NavWheelLine = 16;
         WindowState restoreState;
         double hCentre=-1;
+        // Search: matches for searchedQuery in searchedBook, and the one shown (-1 before the first Enter).
+        public const int MaxHits = 9999;
+        List<SearchHit> hits = new List<SearchHit>();
+        int hitIndex = -1, searchVersion;
+        string searchedQuery;
+        Book searchedBook;
+        readonly DispatcherTimer searchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         public bool IsFullScreen { get { return fullScreen; } }
         static readonly string[][] palettes = {
             new [] {"#F9FAF4","#303830","#566254","#DFE2D6","#365F45","#E3ECD9","#EEF0E7","#E6E9DE","#FBF9EF"},
@@ -129,6 +136,14 @@ namespace LeafReader {
                 else {record.Page=page;record.Offset=pageOffset;}
                 SaveSoon();
             };
+            var searchBox=UI<TextBox>("SearchBox");
+            // Search as you type once typing pauses, like a browser's find bar.
+            searchBox.TextChanged += delegate { searchTimer.Stop(); searchTimer.Start(); };
+            searchTimer.Tick += delegate { RunSearch(true); };
+            searchBox.KeyDown += (s,e) => {
+                if(e.Key==Key.Enter) { FindNext(Keyboard.Modifiers==ModifierKeys.Shift?-1:1); e.Handled=true; }
+            };
+            Click("SearchPrev", () => FindNext(-1)); Click("SearchNext", () => FindNext(1)); Click("SearchClose", CloseSearch);
             UI<ListBox>("Navigation").SelectionChanged += delegate {
                 var selected=UI<ListBox>("Navigation").SelectedItem as NavItem;
                 if (!updating && selected!=null) Go(selected.Page);
@@ -198,7 +213,13 @@ namespace LeafReader {
             wheelTimer.Stop();
             bool control = Keyboard.Modifiers == ModifierKeys.Control;
             var input=Keyboard.FocusedElement as TextBox;
-            if (control && e.Key==Key.O) PickFile();
+            if (control && e.Key==Key.F) OpenSearch();
+            else if (e.Key==Key.F3 && (Keyboard.Modifiers & ~ModifierKeys.Shift)==ModifierKeys.None) {
+                if(SearchOpen) FindNext(Keyboard.Modifiers==ModifierKeys.Shift?-1:1); else OpenSearch();
+            }
+            // Esc closes the search bar before it leaves full screen or closes settings.
+            else if (e.Key==Key.Escape && SearchOpen) CloseSearch();
+            else if (control && e.Key==Key.O) PickFile();
             else if(control && e.Key==Key.D) ToggleMark();
             else if(control && (e.Key==Key.Add || e.Key==Key.OemPlus)) ChangeZoom(10);
             else if(control && (e.Key==Key.Subtract || e.Key==Key.OemMinus)) ChangeZoom(-10);
@@ -317,7 +338,119 @@ namespace LeafReader {
             var cover=UI<Border>("Cover");
             cover.Child=book.IsSample?(UIElement)new Botany(true):new TextBlock { Text=book.Type, Foreground=Brushes.White,FontFamily=new FontFamily("Georgia"),FontSize=12,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center };
             if(pref.Layout!=0)UI<ScrollViewer>("Viewport").ScrollToTop();
+            hits=new List<SearchHit>(); hitIndex=-1; searchedBook=null;
             Panels(); BuildNav(); UpdateView();
+            // Count matches in the new book, but stay at the restored reading position until Enter.
+            if(SearchOpen) RunSearch(false);
+        }
+        public bool SearchOpen { get { return UI<Border>("SearchBar").Visibility==Visibility.Visible; } }
+        public void OpenSearch() {
+            UI<Border>("SearchBar").Visibility=Visibility.Visible;
+            var box=UI<TextBox>("SearchBox");
+            // Selected page text becomes the search term, as in Word and browsers.
+            var selected=Keyboard.FocusedElement as TextBox;
+            if(selected!=null && selected.IsReadOnly && selected.SelectionLength>0 && selected.SelectionLength<=100 && selected.SelectedText.IndexOf('\n')<0)
+                box.Text=selected.SelectedText.Trim();
+            box.Focus(); box.SelectAll();
+            if(searchedQuery!=box.Text || searchedBook!=book) RunSearch(false);
+        }
+        public void CloseSearch() {
+            searchTimer.Stop(); ++searchVersion;
+            hits=new List<SearchHit>(); hitIndex=-1; searchedQuery=null; searchedBook=null;
+            MarkPages();
+            UI<Border>("SearchBar").Visibility=Visibility.Collapsed;
+            Keyboard.ClearFocus();
+        }
+        async void RunSearch(bool jump) {
+            searchTimer.Stop();
+            string query=UI<TextBox>("SearchBox").Text;
+            var current=book;
+            int version=++searchVersion;
+            hits=new List<SearchHit>(); hitIndex=-1; searchedQuery=query; searchedBook=current;
+            MarkPages();
+            if(query.Length>0 && current.Pdf==null) {
+                UI<TextBlock>("SearchCount").Text="搜索中…";
+                var found=await Task.Run(()=>current.Find(query,MaxHits));
+                if(version!=searchVersion) return;
+                hits=found;
+            }
+            SearchStatus();
+            if(jump) FindNext(1); else MarkPages();
+        }
+        // Moves to the next or previous match. The first move starts from the current reading position.
+        public void FindNext(int direction) {
+            if(searchedQuery!=UI<TextBox>("SearchBox").Text || searchedBook!=book) { RunSearch(true); return; }
+            if(hits.Count==0) return;
+            if(hitIndex>=0) hitIndex=(hitIndex+direction+hits.Count)%hits.Count;
+            else if(direction>0) { hitIndex=hits.FindIndex(h=>h.Page>=page); if(hitIndex<0) hitIndex=0; }
+            else { hitIndex=hits.FindLastIndex(h=>h.Page<page); if(hitIndex<0) hitIndex=hits.Count-1; }
+            SearchStatus();
+            var hit=hits[hitIndex];
+            // Pages already on screen stay put; otherwise turn to the match's page.
+            if(PageElement(hit.Page)==null || (pref.Layout!=0 && (hit.Page<page || hit.Page>=page+Step))) Go(hit.Page);
+            Highlight(true);
+        }
+        void SearchStatus() {
+            string query=UI<TextBox>("SearchBox").Text;
+            UI<TextBlock>("SearchCount").Text=query.Length==0?"":book.Pdf!=null?"PDF 不支持":hits.Count==0?"无结果"
+                :(hitIndex<0?"":(hitIndex+1)+" / ")+hits.Count+(hits.Count>=MaxHits?"+":"")+(hitIndex<0?" 个结果":"");
+            UI<Button>("SearchPrev").IsEnabled=UI<Button>("SearchNext").IsEnabled=hits.Count>0;
+        }
+        IEnumerable<FrameworkElement> LivePages() {
+            return (strip!=null?strip.Children:UI<StackPanel>("Pages").Children).OfType<FrameworkElement>();
+        }
+        FrameworkElement PageElement(int n) {
+            if(strip!=null) return strip.Live(n);
+            return LivePages().FirstOrDefault(p=>p.Tag is int && (int)p.Tag==n);
+        }
+        // The title and body text boxes of a page on screen.
+        static IEnumerable<TextBox> PageTexts(FrameworkElement page) {
+            var paper=page as Border;
+            var content=paper==null?null:paper.Child as StackPanel;
+            return content==null?Enumerable.Empty<TextBox>():content.Children.OfType<TextBox>().Where(t=>t.Tag is string);
+        }
+        TextBox PageText(int n,bool heading) {
+            return PageTexts(PageElement(n)).FirstOrDefault(t=>(string)t.Tag==(heading?"heading":"body"));
+        }
+        // Marks every match in one of a page's text boxes; the current match is darker.
+        void Mark(TextBox box,int n) {
+            bool heading=(string)box.Tag=="heading";
+            var starts=new List<int>();
+            int current=-1;
+            if(searchedBook==book && searchedQuery!=null) {
+                // Matches are in reading order, so find the page's first one by binary search.
+                int lo=0,hi=hits.Count;
+                while(lo<hi) { int mid=(lo+hi)/2; if(hits[mid].Page<n) lo=mid+1; else hi=mid; }
+                for(int i=lo;i<hits.Count && hits[i].Page==n;i++) {
+                    if(hits[i].InHeading!=heading) continue;
+                    starts.Add(hits[i].Start);
+                    if(i==hitIndex) current=hits[i].Start;
+                }
+            }
+            MatchMarks.Set(box,starts,searchedQuery==null?0:searchedQuery.Length,current,Brush("Accent"));
+        }
+        void MarkPages() {
+            foreach(var p in LivePages()) if(p.Tag is int) foreach(var box in PageTexts(p)) Mark(box,(int)p.Tag);
+        }
+        // Updates the marks on screen and, when asked, scrolls the current match into view.
+        void Highlight(bool show) {
+            MarkPages();
+            if(!show || hitIndex<0 || searchedQuery==null) return;
+            var hit=hits[hitIndex];
+            var box=PageText(hit.Page,hit.InHeading);
+            if(box==null) return;
+            wheelTimer.Stop();
+            var viewer=UI<ScrollViewer>("Viewport");
+            viewer.UpdateLayout();
+            if(!box.IsDescendantOf(viewer)) return;
+            Rect at=box.GetRectFromCharacterIndex(hit.Start);
+            if(at.IsEmpty) return;
+            // Position relative to the visible area. Keep the match in the upper middle, clear of the search bar.
+            at=box.TransformToAncestor(viewer).TransformBounds(at);
+            double h=viewer.ViewportHeight;
+            if(at.Top<h*.15 || at.Bottom>h*.85) viewer.ScrollToVerticalOffset(viewer.VerticalOffset+at.Top-h*.35);
+            if(at.Left<0 || at.Right>viewer.ViewportWidth) viewer.ScrollToHorizontalOffset(viewer.HorizontalOffset+at.Left-viewer.ViewportWidth/2);
+            viewer.UpdateLayout();
         }
         void RecentMenu() {
             var m=new ContextMenu();
@@ -378,10 +511,13 @@ namespace LeafReader {
             wheelTimer.Stop();
             int max=book.Count-1;
             // On an odd-numbered final spread the Next button stops at its last real page.
-            page=Clamp(dest,0,max); pageOffset=0;
+            int target=Clamp(dest,0,max);
+            page=target; pageOffset=0;
             if(pref.Remember) {record.Page=page;record.Offset=0;}
+            // SyncNav lays out the contents list, which can apply a pending scroll of the reading area
+            // and make the page strip report the old page. Jump to the target, not to whatever page now says.
             SyncNav(); UpdateStatus(); SaveSoon();
-            if(strip!=null && pref.Layout==0) {strip.Jump(page,0);return;}
+            if(strip!=null && pref.Layout==0) {strip.Jump(target,0);return;}
             Render();
             if(pref.Layout==0)return;
             UI<ScrollViewer>("Viewport").ScrollToTop(); UI<ScrollViewer>("Viewport").ScrollToLeftEnd();
@@ -508,18 +644,25 @@ namespace LeafReader {
                 var chapter=Text("第"+chapterNumbers[n]+"章",13,"Accent");chapter.FontWeight=FontWeights.DemiBold;content.Children.Add(chapter);
             }
             // A long chapter spans several pages; only its first page shows the chapter title.
+            TextBox title=null;
             if(part.StartsChapter) {
-                var title=Selectable(part.Heading,book.IsSample?36:29,"PageInk",BodyFont); title.FontWeight=FontWeights.Bold;
-                title.Margin=new Thickness(0,8,0,19); content.Children.Add(title);
+                title=Selectable(part.Heading,book.IsSample?36:29,"PageInk",BodyFont); title.FontWeight=FontWeights.Bold;
+                title.Margin=new Thickness(0,8,0,19); title.Tag="heading"; content.Children.Add(title);
             }
             if(book.IsSample && n==0) {
                 content.Children.Add(new Border {Child=new Botany(false,pref.Theme==2),Height=173,ClipToBounds=true});
                 var caption=Text("图 1   银杏叶片的扇形轮廓与分叉叶脉",11,"Muted"); caption.Margin=new Thickness(0,7,0,16);
                 content.Children.Add(caption);
             }
-            var body=Selectable(part.Body,pref.FontSize,"PageInk",BodyFont);
+            var body=Selectable(part.Body,pref.FontSize,"PageInk",BodyFont); body.Tag="body";
             TextBlock.SetLineHeight(body,pref.FontSize*pref.LineHeight);TextBlock.SetLineStackingStrategy(body,LineStackingStrategy.BlockLineHeight);
             content.Children.Add(body);
+            // Pages are rebuilt on scroll, zoom and layout changes. Marks need the box on screen, so add them once it is.
+            if(searchedQuery!=null) foreach(var box in new[]{title,body}) {
+                if(box==null) continue;
+                var target=box;
+                Window.Dispatcher.BeginInvoke(new Action(()=>{ if(searchedQuery!=null) Mark(target,n); }),DispatcherPriority.Loaded);
+            }
             var paper=new Border { Width=640,MinHeight=560,Padding=new Thickness(42,29,42,37),Child=content,VerticalAlignment=VerticalAlignment.Top,
                 Background=Brush("Paper"),BorderBrush=Brush("Line"),BorderThickness=new Thickness(1) };
             return paper;
@@ -572,6 +715,7 @@ namespace LeafReader {
                 Window.Dispatcher.BeginInvoke(new Action(()=>FillPdf(holder,current,n,pixels,theme,version)),DispatcherPriority.Background);
                 paper=holder;
             }
+            paper.Tag=n;
             paper.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
             double factor=Scale(paper.DesiredSize.Width,paper.DesiredSize.Height,column,height);
             if(n==page)lastScale=factor;

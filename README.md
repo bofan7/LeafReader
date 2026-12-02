@@ -11,6 +11,7 @@ Windows 上的轻量阅读器，支持 PDF、EPUB 和 TXT。
 - 缩放 25%–400%：Ctrl+滚轮、Ctrl+加减号、状态栏滑块，Ctrl+0 恢复自动
 - 全屏阅读：F11 进入，Esc 退出
 - TXT / EPUB 正文可选中复制（Ctrl+C 或右键菜单）
+- TXT / EPUB 全文搜索：Ctrl+F 打开，Enter / F3 下一个，Shift+Enter / Shift+F3 上一个，Esc 关闭
 - TXT 自动识别 UTF-8 / GBK 编码和章节标题
 
 ## 构建

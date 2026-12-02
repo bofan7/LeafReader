@@ -20,6 +20,10 @@ namespace LeafReader {
         public bool StartsChapter;
         public LeafPage(string heading, string body, bool first = true) { Heading = heading; Body = body; StartsChapter = first; }
     }
+    public struct SearchHit {
+        public int Page, Start;
+        public bool InHeading;
+    }
     public class Book {
         public string Key, Title, Type;
         public List<LeafPage> Pages = new List<LeafPage>();
@@ -112,6 +116,22 @@ namespace LeafReader {
                     AddText(heading, content.Length == 0 && h != null ? heading : content);
                 }
             }
+        }
+        // Case-insensitive matches in reading order: a page's chapter title (shown on its first page) before its text.
+        // PDF pages are images from the system renderer, which gives no text to search.
+        public List<SearchHit> Find(string query, int max) {
+            var hits = new List<SearchHit>();
+            if (Pdf != null || string.IsNullOrEmpty(query)) return hits;
+            for (int n = 0; n < Pages.Count && hits.Count < max; n++) {
+                if (Pages[n].StartsChapter) Scan(hits, n, true, Pages[n].Heading, query, max);
+                Scan(hits, n, false, Pages[n].Body, query, max);
+            }
+            return hits;
+        }
+        static void Scan(List<SearchHit> hits, int page, bool heading, string text, string query, int max) {
+            for (int i = text.IndexOf(query, StringComparison.OrdinalIgnoreCase); i >= 0 && hits.Count < max;
+                 i = text.IndexOf(query, i + query.Length, StringComparison.OrdinalIgnoreCase))
+                hits.Add(new SearchHit { Page = page, Start = i, InHeading = heading });
         }
         public async Task<BitmapSource> RenderPdf(int index, int width) {
             using (var page = Pdf.GetPage((uint)index))

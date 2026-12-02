@@ -27,6 +27,11 @@ namespace LeafReader {
             int n=Array.BinarySearch(tops,Math.Max(0,y));
             return Math.Min(heights.Length-1,n>=0?n:~n-1);
         }
+        // The page's element if it is currently laid out, otherwise null.
+        public FrameworkElement Live(int index) {
+            FrameworkElement element;
+            return live.TryGetValue(index,out element)?element:null;
+        }
         public void Jump(int index,double fraction) {
             Place(index,Math.Max(0,Math.Min(.999,fraction)),true);
         }
