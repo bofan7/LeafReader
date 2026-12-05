@@ -40,22 +40,16 @@ namespace WRead {
             log = new StreamWriter(Path.Combine(folder, "self-test.log"), false, new UTF8Encoding(false));
             try {
                 Check(true, "WRead " + typeof(SelfTest).Assembly.GetName().Version + " on " + System.Runtime.InteropServices.RuntimeInformation.OSDescription + " " + System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture);
-                // Which fonts this Mac has, and which face each body font resolves to.
-                var installed = Avalonia.Media.FontManager.Current.SystemFonts.Select(f => f.Name).ToList();
-                var chineseFonts = installed.Where(n => n.Contains("Song") || n.Contains("Kai") || n.Contains("PingFang") || n.Contains("Hei") || n.Contains("Hiragino") || n.Contains("Noto") || n.Contains("Sim")).OrderBy(n => n);
-                Check(true, "Chinese fonts installed: " + string.Join(", ", chineseFonts));
-                foreach (var family in new[] { Fonts.Serif, Fonts.Sans, Fonts.Kai, Fonts.Interface }) {
-                    var faces = new List<string>();
-                    foreach (var name in family.Split(',').Select(s => s.Trim())) {
-                        Avalonia.Media.IGlyphTypeface face;
-                        bool found = Avalonia.Media.FontManager.Current.TryGetGlyphTypeface(new Avalonia.Media.Typeface(name), out face);
-                        faces.Add(name + " -> " + (found ? face.FamilyName + " " + face.Weight + " " + face.Style : "missing"));
-                    }
-                    Check(true, "font " + family + ": " + string.Join("; ", faces));
+                // Which fonts were chosen on macOS; each must be installed and give a regular-weight face for Chinese text.
+                if (OperatingSystem.IsMacOS()) foreach (var family in new[] { Fonts.Serif, Fonts.Sans, Fonts.Kai, Fonts.Interface }) {
+                    string first = family.Split(',')[0].Trim();
+                    Avalonia.Media.IGlyphTypeface face;
+                    bool found = Avalonia.Media.FontManager.Current.TryGetGlyphTypeface(new Avalonia.Media.Typeface(first, Avalonia.Media.FontStyle.Normal, Avalonia.Media.FontWeight.Normal), out face);
+                    ushort glyph = 0;
+                    bool chinese = found && face.TryGetGlyph('银', out glyph) && glyph != 0;
+                    Check(found && chinese && (int)face.Weight <= 450, "font " + family + " -> " + (found ? face.FamilyName + " " + face.Weight : "missing") + (chinese ? ", has Chinese" : ", no Chinese"));
                 }
-                Avalonia.Media.Typeface fallback;
-                if (Avalonia.Media.FontManager.Current.TryMatchCharacter('银', Avalonia.Media.FontStyle.Normal, Avalonia.Media.FontWeight.Normal, Avalonia.Media.FontStretch.Normal, null, null, out fallback))
-                    Check(true, "fallback for Chinese: " + fallback.FontFamily.Name + " " + fallback.Weight);
+                Check(true, "KaiTi installed: " + Fonts.HasKai);
                 string books = Path.Combine(folder, "books");
                 var paths = files.Length > 0 ? files : Fixtures(books);
                 await Wait(300);

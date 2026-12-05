@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Avalonia.Media;
 
 namespace WRead {
@@ -33,11 +34,32 @@ namespace WRead {
 
     static class Fonts {
         static bool Mac { get { return OperatingSystem.IsMacOS(); } }
-        // Latin letters from the first family, Chinese from the next ones that are installed.
-        public static string Serif { get { return Mac ? "Georgia, Songti SC, STSong" : "Georgia, Noto Serif SC, SimSun"; } }
-        public static string Sans { get { return Mac ? "Helvetica Neue, PingFang SC" : "Segoe UI, Microsoft YaHei UI"; } }
-        public static string Kai { get { return Mac ? "Georgia, Kaiti SC, STKaiti" : "Georgia, KaiTi, STKaiti"; } }
-        public static string Interface { get { return Mac ? "PingFang SC, Helvetica Neue" : "Microsoft YaHei UI, Segoe UI"; } }
+        static HashSet<string> installed;
+        static readonly Dictionary<string, string> chosen = new Dictionary<string, string>();
+        // The first of the given families that is installed and has a regular-weight face.
+        // Only installed families are tried: asking macOS for one of its download-on-demand fonts
+        // (Kaiti SC is one) can block, and some families answer a regular request with a medium face.
+        static string Pick(string key, params string[] names) {
+            string found;
+            if (chosen.TryGetValue(key, out found)) return found;
+            if (installed == null) installed = new HashSet<string>(FontManager.Current.SystemFonts.Select(f => f.Name));
+            found = null;
+            foreach (var n in names) {
+                if (!installed.Contains(n)) continue;
+                IGlyphTypeface face;
+                if (FontManager.Current.TryGetGlyphTypeface(new Typeface(n, FontStyle.Normal, FontWeight.Normal), out face) && (int)face.Weight <= 450) { found = n; break; }
+            }
+            chosen[key] = found;
+            return found;
+        }
+        static string List(params string[] names) { return string.Join(", ", names.Where(n => n != null)); }
+        // On macOS the Chinese family comes first: its Latin letters are fine, and Avalonia does not
+        // reliably fall back from a Latin family to the next one for Chinese characters.
+        public static string Serif { get { return Mac ? List(Pick("serif", "Songti SC", "STSong", "Hiragino Mincho ProN"), "Times New Roman") : "Georgia, Noto Serif SC, SimSun"; } }
+        public static string Sans { get { return Mac ? List(Pick("sans", "PingFang SC", "Hiragino Sans GB", "Heiti SC"), "Helvetica Neue") : "Segoe UI, Microsoft YaHei UI"; } }
+        public static string Kai { get { return Mac ? (Pick("kai", "Kaiti SC", "STKaiti", "Kaiti TC", "BiauKai") ?? Serif) : "Georgia, KaiTi, STKaiti"; } }
+        public static bool HasKai { get { return !Mac || Pick("kai", "Kaiti SC", "STKaiti", "Kaiti TC", "BiauKai") != null; } }
+        public static string Interface { get { return Mac ? List(Pick("sans", "PingFang SC", "Hiragino Sans GB", "Heiti SC"), "Helvetica Neue") : "Microsoft YaHei UI, Segoe UI"; } }
         public static string Body(Preferences p) { return p.Kai ? Kai : p.Serif ? Serif : Sans; }
     }
 
