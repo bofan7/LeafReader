@@ -3,7 +3,7 @@ using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
 
-namespace LeafReader {
+namespace WRead {
     // Draw the sample's botanical plate at device resolution, including its leaf venation.
     public sealed class Botany : FrameworkElement {
         readonly bool cover, night;

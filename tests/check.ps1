@@ -2,10 +2,10 @@ param([string]$PreviewDirectory)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $fx = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
-$tmp = Join-Path $env:TEMP ("LeafReaderCheck-" + [guid]::NewGuid().ToString("N"))
+$tmp = Join-Path $env:TEMP ("WReadCheck-" + [guid]::NewGuid().ToString("N"))
 New-Item -Type Directory -Path $tmp | Out-Null
-Copy-Item "$root/LeafReader.exe" $tmp
-$refs = @("$tmp/LeafReader.exe", "$fx/WPF/WindowsBase.dll", "$fx/WPF/PresentationCore.dll",
+Copy-Item "$root/WRead.exe" $tmp
+$refs = @("$tmp/WRead.exe", "$fx/WPF/WindowsBase.dll", "$fx/WPF/PresentationCore.dll",
     "$fx/WPF/PresentationFramework.dll", "$fx/System.Xaml.dll", "$fx/System.IO.Compression.dll",
     "$fx/System.IO.Compression.FileSystem.dll") | ForEach-Object { "/reference:$_" }
 $source = (Get-Item (Join-Path $PSScriptRoot 'Smoke.cs')).FullName

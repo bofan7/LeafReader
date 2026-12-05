@@ -1,4 +1,4 @@
-﻿param([string[]]$WindowsMetadata)
+param([string[]]$WindowsMetadata)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $fx = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
@@ -18,5 +18,5 @@ $refs = @("$fx/WPF/WindowsBase.dll", "$fx/WPF/PresentationCore.dll", "$fx/WPF/Pr
     "$fx/System.IO.Compression.FileSystem.dll", "$fx/System.Runtime.WindowsRuntime.dll",
     $contract.FullName) + @($WindowsMetadata) | ForEach-Object { "/reference:$_" }
 $sources = (Get-ChildItem src -Filter *.cs).FullName
-& "$fx/csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 /out:LeafReader.exe /win32icon:src/Leaf.ico /win32manifest:src/reader.manifest /resource:src/Window.xaml,Window.xaml @refs @sources
+& "$fx/csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 /out:WRead.exe /win32icon:src/WRead.ico /win32manifest:src/reader.manifest /resource:src/Window.xaml,Window.xaml /resource:src/Logo.png,Logo.png @refs @sources
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

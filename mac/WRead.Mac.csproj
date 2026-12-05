@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- WRead for macOS (also runs on Windows and Linux, which is how it is developed and tested).
+       Book parsing, chapter detection, the reading timer and interface text are shared with the
+       Windows app in ../src; the interface is Avalonia and PDF pages come from PDFium. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>WRead</AssemblyName>
+    <RootNamespace>WRead</RootNamespace>
+    <Version>1.0.0</Version>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <ApplicationIcon>..\src\WRead.ico</ApplicationIcon>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>..\src\reader.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\src\Book.cs;..\src\Chapters.cs;..\src\ReadingTimer.cs;..\src\Lang.cs;..\src\UiText.cs" LinkBase="Shared" />
+    <EmbeddedResource Include="..\src\Logo.png" LogicalName="Logo.png" />
+    <Compile Remove="tests\**" />
+    <AvaloniaResource Remove="tests\**" />
+    <None Remove="tests\**" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23" />
+    <!-- PDFium native libraries: macOS (x64 and arm64) for the app, Windows for local development and tests. -->
+    <PackageReference Include="bblanchon.PDFium.macOS" Version="160.0.8193" />
+    <PackageReference Include="bblanchon.PDFium.Win32" Version="160.0.8193" />
+  </ItemGroup>
+</Project>

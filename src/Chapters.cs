@@ -4,7 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 
-namespace LeafReader {
+namespace WRead {
     public class TextChapter {
         public string Heading, Body;
         // False for the text before the first heading, which is titled after the book.

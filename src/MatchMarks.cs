@@ -6,7 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Media;
 
-namespace LeafReader {
+namespace WRead {
     // Paints search matches behind a page's text. A TextBox selection cannot do this: without keyboard
     // focus it is drawn in the system's inactive colour, which is almost invisible on the paper.
     public sealed class MatchMarks : Adorner {
@@ -47,28 +47,84 @@ namespace LeafReader {
         protected override void OnRender(DrawingContext dc) {
             if (Starts == null) return;
             foreach (int start in Starts)
-                foreach (var r in Runs(start)) {
+                foreach (var r in TextRuns.Of(box, start, start + Length)) {
                     bool now = start == Current;
                     dc.DrawRoundedRectangle(now ? current : others, now ? outline : null, r, 2, 2);
                 }
         }
+    }
 
-        // One rectangle per line the match covers, sized to the glyphs rather than the full line spacing.
-        IEnumerable<Rect> Runs(int start) {
-            int end = Math.Min(box.Text.Length, start + Length);
-            double glyph = box.FontSize * 1.3;
-            Rect run = Rect.Empty;
-            for (int i = start; i < end; i++) {
-                Rect lead = box.GetRectFromCharacterIndex(i), trail = box.GetRectFromCharacterIndex(i, true);
-                if (lead.IsEmpty) continue;
-                // The trailing edge of a line's last character can report the next line.
-                double width = Math.Abs(trail.Top - lead.Top) < 1 ? trail.Left - lead.Left : box.FontSize;
-                var cell = new Rect(lead.Left, lead.Top + Math.Max(0, (lead.Height - glyph) / 2), Math.Max(1, width), Math.Min(glyph, lead.Height));
-                if (!run.IsEmpty && Math.Abs(run.Top - cell.Top) < 1) run.Union(cell);
-                else { if (!run.IsEmpty) yield return Pad(run); run = cell; }
-            }
-            if (!run.IsEmpty) yield return Pad(run);
+    // Paints a selection that spans several text boxes, one part per box, in the same colour as a normal selection.
+    public sealed class SelectionMarks : Adorner {
+        readonly TextBox box;
+        readonly Brush fill;
+        public int Start { get; private set; }
+        public int End { get; private set; }
+        SelectionMarks(TextBox adorned, Brush accent) : base(adorned) {
+            box = adorned; IsHitTestVisible = false;
+            var b = accent.CloneCurrentValue(); b.Opacity = .3; b.Freeze(); fill = b;
         }
-        static Rect Pad(Rect r) { r.Inflate(1.5, 0); return r; }
+        // Shows characters start to end of the box as selected, or removes the marks when the range is empty.
+        public static void Set(TextBox box, int start, int end, Brush accent) {
+            var layer = AdornerLayer.GetAdornerLayer(box);
+            if (layer == null) return;
+            var marks = Of(box);
+            if (end <= start) { if (marks != null) layer.Remove(marks); return; }
+            if (marks == null) { marks = new SelectionMarks(box, accent); layer.Add(marks); }
+            marks.Start = start; marks.End = end; marks.InvalidateVisual();
+        }
+        public static SelectionMarks Of(TextBox box) {
+            var layer = AdornerLayer.GetAdornerLayer(box);
+            var existing = layer == null ? null : layer.GetAdorners(box);
+            return existing == null ? null : existing.OfType<SelectionMarks>().FirstOrDefault();
+        }
+        protected override void OnRender(DrawingContext dc) {
+            foreach (var r in TextRuns.Of(box, Start, End, false)) dc.DrawRectangle(fill, null, r);
+        }
+    }
+
+    public static class TextRuns {
+        // One rectangle per visual line of characters start to end. Glyph-sized for search marks;
+        // full line height for selections, so the lines of a selection join up as a normal selection does.
+        // Lines are found from character positions: TextBox's line-index methods disagree with the
+        // layout once a custom line height is set, so they cannot be used here.
+        public static IEnumerable<Rect> Of(TextBox box, int start, int end, bool glyphs = true) {
+            string text = box.Text;
+            end = Math.Min(text.Length, end); start = Math.Max(0, start);
+            if (end <= start) yield break;
+            double glyph = box.FontSize * 1.3, lineHeight = TextBlock.GetLineHeight(box);
+            for (int i = start; i < end; ) {
+                Rect lead = box.GetRectFromCharacterIndex(i);
+                if (lead.IsEmpty) yield break;
+                // The last character on this line: positions only move down, so binary search on the line's top.
+                int lo = i, hi = end - 1;
+                while (lo < hi) {
+                    int mid = (lo + hi + 1) / 2;
+                    if (Math.Abs(box.GetRectFromCharacterIndex(mid).Top - lead.Top) < 1) lo = mid; else hi = mid - 1;
+                }
+                int last = lo;
+                while (last > i && text[last] == '\n') last--;
+                double right;
+                if (text[last] == '\n') {
+                    // A selected empty line shows a small block, as a normal selection does; search marks skip it.
+                    if (glyphs) { i = lo + 1; continue; }
+                    right = lead.Left + box.FontSize * .4;
+                } else {
+                    Rect lastLead = box.GetRectFromCharacterIndex(last), lastTrail = box.GetRectFromCharacterIndex(last, true);
+                    // The trailing edge of a line's last character can report the next line.
+                    right = Math.Abs(lastTrail.Top - lastLead.Top) < 1 ? lastTrail.Left : lastLead.Left + box.FontSize * .6;
+                }
+                Rect r;
+                if (glyphs) {
+                    r = new Rect(lead.Left, lead.Top + Math.Max(0, (lead.Height - glyph) / 2), Math.Max(1, right - lead.Left), Math.Min(glyph, lead.Height));
+                    r.Inflate(1.5, 0);
+                } else {
+                    double h = double.IsNaN(lineHeight) || lineHeight < lead.Height ? lead.Height : lineHeight;
+                    r = new Rect(lead.Left, lead.Top - (h - lead.Height) / 2, Math.Max(1, right - lead.Left), h);
+                }
+                yield return r;
+                i = lo + 1;
+            }
+        }
     }
 }

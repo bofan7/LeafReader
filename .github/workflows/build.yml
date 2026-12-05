@@ -1,0 +1,73 @@
+# Builds WRead for macOS (Apple silicon and Intel) on real Macs, runs the app's self-test there,
+# and publishes a release with the macOS disk images and the Windows exe when a v* tag is pushed.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: osx-arm64
+            runner: macos-15
+          - rid: osx-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Publish
+        run: dotnet publish mac/WRead.Mac.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o publish
+      - name: Package WRead.app and the disk image
+        run: bash mac/package.sh ${{ matrix.rid }} publish
+      - name: Self-test the packaged app
+        timeout-minutes: 5
+        run: |
+          mkdir -p selftest
+          dist/WRead.app/Contents/MacOS/WRead --self-test "$PWD/selftest"
+      - name: Show the self-test log
+        if: always()
+        run: cat selftest/self-test.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest-${{ matrix.rid }}
+          path: selftest/*.*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WRead-${{ matrix.rid }}
+          path: dist/*.dmg
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: macos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: WRead-*
+          merge-multiple: true
+          path: assets
+      - name: Add the Windows exe
+        run: cp WRead.exe assets/WRead-Windows.exe
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" assets/* \
+            --title "WRead ${{ github.ref_name }}" \
+            --notes-file .github/release-notes.md

@@ -1,0 +1,145 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
+
+namespace WRead {
+    // Runs the app's main features against generated books and saves screenshots.
+    // The macOS build runs this on the packaged app: WRead.app/Contents/MacOS/WRead --self-test <folder>
+    static class SelfTest {
+        static int failed;
+        static StreamWriter log;
+        static void Check(bool ok, string name) {
+            string line = (ok ? "PASS " : "FAIL ") + name;
+            Console.WriteLine(line); log.WriteLine(line); log.Flush();
+            if (!ok) failed++;
+        }
+        static async Task Wait(int ms) { await Task.Delay(ms); Dispatcher.UIThread.RunJobs(); }
+        static async Task Until(Func<bool> done, int ms = 4000) {
+            var w = System.Diagnostics.Stopwatch.StartNew();
+            while (!done() && w.ElapsedMilliseconds < ms) await Wait(40);
+        }
+        static void Shot(Window window, string folder, string name) {
+            double s = window.RenderScaling;
+            var size = new PixelSize((int)(window.Bounds.Width * s), (int)(window.Bounds.Height * s));
+            using (var bitmap = new RenderTargetBitmap(size, new Vector(96 * s, 96 * s))) {
+                bitmap.Render(window);
+                bitmap.Save(Path.Combine(folder, name + ".png"));
+            }
+        }
+
+        public static async Task<int> Run(MainWindow w, string folder, string[] files) {
+            Directory.CreateDirectory(folder);
+            log = new StreamWriter(Path.Combine(folder, "self-test.log"), false, new UTF8Encoding(false));
+            try {
+                Check(true, "WRead " + typeof(SelfTest).Assembly.GetName().Version + " on " + System.Runtime.InteropServices.RuntimeInformation.OSDescription + " " + System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture);
+                string books = Path.Combine(folder, "books");
+                var paths = files.Length > 0 ? files : Fixtures(books);
+                await Wait(300);
+                Check(w.TabCount == 1 && w.CurrentBook.IsSample, "starts with the sample book");
+                Shot(w, folder, "mac-sample");
+
+                await w.Open(paths);
+                await Wait(400);
+                Check(w.TabCount == paths.Length, "each document opens in its own tab: " + string.Join(" | ", w.TabTitles));
+                // Chapters
+                w.ActivateTab(0); await Wait(300);
+                Check(w.CurrentBook.Pages.Count >= 3 && w.ContentsCount >= 3, "chapters found in the TXT book: " + w.ContentsCount);
+                w.Go(2); await Wait(300);
+                Check(w.CurrentPage == 2, "go to a page");
+                Shot(w, folder, "mac-reading");
+                // Search
+                w.OpenSearch(); w.SearchText = "银杏"; await w.Search(true); await Wait(300);
+                Check(w.SearchOpen && w.SearchCountText.Contains("/") && w.MarkedBlocks > 0, "search finds and marks matches: " + w.SearchCountText);
+                Shot(w, folder, "mac-search");
+                w.CloseSearch(); await Wait(100);
+                Check(w.MarkedBlocks == 0, "closing search clears the marks");
+                // EPUB and PDF
+                w.ActivateTab(1); await Wait(300);
+                Check(w.CurrentBook.Type == "EPUB" && w.CurrentBook.Title == "测试书" && w.CurrentBook.Count == 2, "EPUB opens with its title and chapters");
+                w.ActivateTab(2); await Wait(200);
+                Check(w.CurrentBook.IsPdf && w.CurrentBook.Count == 2, "PDF opens: " + w.CurrentBook.Count + " pages");
+                var bitmap = await w.CurrentBook.RenderPdf(0, 300, Avalonia.Media.Colors.Black, Avalonia.Media.Colors.White, false);
+                Check(bitmap.PixelSize.Width == 300 && Math.Abs(bitmap.PixelSize.Height / 300.0 - 1.4) < .02, "PDFium draws a page: " + bitmap.PixelSize);
+                await Wait(600);
+                Shot(w, folder, "mac-pdf");
+                // Themes, language and the rest reminder
+                w.ActivateTab(0); await Wait(200);
+                w.Settings.Theme = 2; w.SetLanguage(false); await Wait(300);
+                Shot(w, folder, "mac-night");
+                w.SetLanguage(true); await Wait(300);
+                Check(w.English, "switches to English");
+                Shot(w, folder, "mac-english");
+                w.SetLanguage(false); w.Settings.Theme = 0; w.SetLanguage(false); await Wait(200);
+                w.Timer.SinceBreak = MainWindow.RestEvery; w.ShowRest(); await Wait(500);
+                Check(w.RestOpen && w.RestStage == "intro", "eye-rest reminder opens");
+                // Off-screen captures mishandle the blur behind the card, so take this one without it.
+                w.BlurBehindRest(false); await Wait(100);
+                Shot(w, folder, "mac-rest");
+                w.BlurBehindRest(true);
+                // Time to take a real screen capture as well, when debugging how the reminder is drawn.
+                if (Environment.GetEnvironmentVariable("WREAD_SELFTEST_PAUSE") == "1") await Wait(4000);
+                MainWindow.RestSeconds = 1; w.StartRest(); await Until(() => w.RestStage == "done", 3000);
+                Check(w.RestStage == "done" && w.Timer.SinceBreak == TimeSpan.Zero, "rest countdown finishes");
+                w.CloseRest(true); await Wait(300);
+                Check(!w.RestOpen, "reminder closes");
+                // Tabs
+                w.CloseTab(2); await Wait(100);
+                Check(w.TabCount == paths.Length - 1, "closing a tab");
+                // GBK, the usual encoding of Chinese TXT downloads
+                string gbk = Path.Combine(books, "gbk.txt");
+                File.WriteAllText(gbk, "第一章 天色\n" + string.Concat(Enumerable.Repeat("银杏树旁的风。", 30)) + "\n第二章 雨后\n正文", Encoding.GetEncoding(936));
+                var gbkBook = await Book.Open(gbk);
+                Check(gbkBook.Pages.Count == 2 && gbkBook.Pages[0].Heading == "第一章 天色" && gbkBook.Pages[1].Heading == "第二章 雨后", "GBK text file opens with its chapters");
+                Check(ReadingTimer.Format(TimeSpan.FromMinutes(65)) == "1 小时 05 分", "reading time format");
+            } catch (Exception ex) {
+                Check(false, "unexpected error: " + ex);
+            }
+            Console.WriteLine(failed == 0 ? "ALL PASSED" : failed + " FAILED");
+            log.WriteLine(failed == 0 ? "ALL PASSED" : failed + " FAILED");
+            log.Dispose();
+            return failed == 0 ? 0 : 1;
+        }
+
+        // A TXT book with chapters, a small EPUB and a two-page PDF.
+        static string[] Fixtures(string dir) {
+            Directory.CreateDirectory(dir);
+            var txt = new StringBuilder();
+            string[] names = { "第一章 秋天的折扇", "第二章 香樟与清风", "第三章 竹影穿过窗台", "第四章 雨后的石阶" };
+            foreach (var n in names) {
+                txt.Append(n).Append('\n');
+                for (int i = 0; i < 6; i++) txt.Append("捡起一枚银杏叶，迎着天光看，细脉从叶柄处分开，向扇缘延伸。叶面没有一条醒目的主脉，只有许多条细线，一路分岔，一路向外生长。\n\n");
+            }
+            string txtPath = Path.Combine(dir, "草木手记.txt");
+            File.WriteAllText(txtPath, txt.ToString(), new UTF8Encoding(false));
+            string epubPath = Path.Combine(dir, "book.epub");
+            if (File.Exists(epubPath)) File.Delete(epubPath);
+            using (var zip = ZipFile.Open(epubPath, ZipArchiveMode.Create)) {
+                Action<string, string> add = (p, x) => { using (var o = new StreamWriter(zip.CreateEntry(p).Open(), new UTF8Encoding(false))) o.Write(x); };
+                add("META-INF/container.xml", "<container><rootfile full-path='OPS/book.opf'/></container>");
+                add("OPS/book.opf", "<package><metadata><title>测试书</title></metadata><manifest><item id='a' href='a.xhtml' media-type='application/xhtml+xml'/><item id='b' href='b.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='a'/><itemref idref='b'/></spine></package>");
+                add("OPS/a.xhtml", "<html><body><h1>第一章</h1><p>第一段文字</p></body></html>");
+                add("OPS/b.xhtml", "<html><body><h1>第二章</h1><p>第二段文字</p></body></html>");
+            }
+            var pdf = new StringBuilder("%PDF-1.4\n");
+            string draw = "0.43 0.13 0.17 rg 30 30 160 210 re f";
+            string[] blocks = { "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 420] /Contents 5 0 R /Resources << >> >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 420 300] /Contents 5 0 R /Resources << >> >>",
+                "<< /Length " + draw.Length + " >>\nstream\n" + draw + "\nendstream" };
+            var offsets = new StringBuilder("0000000000 65535 f \n");
+            for (int i = 0; i < blocks.Length; i++) { offsets.Append(pdf.Length.ToString("D10") + " 00000 n \n"); pdf.Append((i + 1) + " 0 obj\n" + blocks[i] + "\nendobj\n"); }
+            int pos = pdf.Length; pdf.Append("xref\n0 6\n" + offsets + "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + pos + "\n%%EOF");
+            string pdfPath = Path.Combine(dir, "plates.pdf");
+            File.WriteAllText(pdfPath, pdf.ToString(), Encoding.ASCII);
+            return new[] { txtPath, epubPath, pdfPath };
+        }
+    }
+}

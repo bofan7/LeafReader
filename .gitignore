@@ -1,4 +1,11 @@
-# Build output: run build.ps1 to produce it
-*.exe
+# WRead.exe is committed on purpose, so the app works straight after a clone or download.
+# Other build output:
 *.pdb
+LeafReader.exe
+mac/bin/
+mac/obj/
+publish/
+dist/
+selftest/
 .venv/
+*.lnk

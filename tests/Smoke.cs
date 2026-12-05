@@ -12,7 +12,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using LeafReader;
+using WRead;
 
 class Smoke {
     static void Check(bool ok,string name) {
@@ -95,11 +95,61 @@ class Smoke {
         var front=Chapters.Split("作者：某人\n第一章 甲\n正文","书名");
         Check(front.Count==2 && front[0].Heading=="书名" && !front[0].Detected && front[1].Detected,"text before the first chapter");
     }
+    // Clipboard managers can hold the clipboard briefly, so retry a few times.
+    static async Task Retry(Action set) {
+        for(int i=0;i<10;i++){ bool ok=false; try{set();ok=true;}catch(System.Runtime.InteropServices.COMException){} if(ok)return; await Task.Delay(50); }
+    }
+    static void TimerChecks() {
+        var p=new Preferences();
+        var now=new DateTime(2026,3,10,21,0,0);var clock=TimeSpan.Zero;
+        var t=new ReadingTimer(p,()=>now,()=>clock);
+        Action<double> pass=s=>{clock+=TimeSpan.FromSeconds(s);now=now.AddSeconds(s);};
+        pass(5);t.Flush();
+        Check(t.Today==TimeSpan.Zero,"timer counts nothing while stopped");
+        t.Update(true);for(int i=0;i<90;i++){pass(1);t.Flush();}
+        Check(t.Today==TimeSpan.FromSeconds(90) && ReadingTimer.Format(t.Today)=="1 分钟","timer counts running seconds");
+        t.Update(false);pass(600);t.Flush();t.Update(true);
+        Check(t.Today==TimeSpan.FromSeconds(90),"time in the background is not counted");
+        pass(3600);t.Flush();
+        Check(t.Today==TimeSpan.FromSeconds(90)+ReadingTimer.MaxStep,"a long gap such as sleep counts at most "+ReadingTimer.MaxStep.TotalSeconds+" s");
+        now=new DateTime(2026,3,11,1,59,0);
+        for(int i=0;i<30;i++){pass(1);t.Flush();}
+        Check(p.ReadingDay=="2026-03-10" && t.Today.TotalSeconds>=120,"reading after midnight counts for the evening before");
+        now=new DateTime(2026,3,11,2,0,5);clock+=TimeSpan.FromSeconds(1);t.Flush();
+        Check(p.ReadingDay=="2026-03-11" && t.Today==TimeSpan.FromSeconds(1),"the day resets at 2:00: "+t.Today.TotalSeconds);
+        Check(ReadingTimer.Format(TimeSpan.FromMinutes(65))=="1 小时 05 分" && ReadingTimer.Format(TimeSpan.Zero)=="0 分钟","reading time format");
+        // Time since the last eye break
+        var bp=new Preferences();var bclock=TimeSpan.Zero;var bt=new ReadingTimer(bp,()=>now,()=>bclock);
+        Action<double> step=s=>{bclock+=TimeSpan.FromSeconds(s);bt.Flush();};
+        bt.Update(true);for(int i=0;i<1800;i++)step(1);
+        Check(bt.SinceBreak==TimeSpan.FromMinutes(30),"reading time since the last break adds up");
+        bt.Update(false);step(300);bt.Update(true);
+        Check(bt.SinceBreak==TimeSpan.FromMinutes(30),"a short time away is not a break");
+        bt.Update(false);step(600);bt.Update(true);
+        Check(bt.SinceBreak==TimeSpan.Zero,"ten minutes away counts as a break");
+        bt.Update(false);bclock+=TimeSpan.FromHours(2);bt.Update(true);
+        Check(bt.SinceBreak==TimeSpan.Zero,"sleep counts as a break");
+        double counted=bt.Today.TotalSeconds;bp.CountTime=false;
+        for(int i=0;i<60;i++)step(1);
+        Check(bt.Today.TotalSeconds==counted && bt.SinceBreak==TimeSpan.FromMinutes(1),"with counting off, today's time stays but the eye-rest timer still runs");
+        bp.CountTime=true;
+        var restarted=new ReadingTimer(p,()=>now,()=>TimeSpan.Zero);
+        Check(restarted.Today==TimeSpan.FromSeconds(1),"today's time survives a restart");
+        p.ReadingDay="2026-03-01";p.ReadingSeconds=5000;
+        Check(restarted.Today==TimeSpan.Zero,"time saved on an earlier day starts again from zero");
+    }
     static async Task Run(string[] args) {
-        ChapterChecks();
-        var dir=Path.Combine(Path.GetTempPath(),"LeafReader-"+Guid.NewGuid().ToString("N"));
+        ChapterChecks();TimerChecks();
+        var dir=Path.Combine(Path.GetTempPath(),"WRead-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         Fixtures(dir);var prefs=Preferences.Read(dir);
+        // Settings saved under the old LeafReader name carry over, and are then saved under the new one.
+        var oldPrefs=new Preferences{DirectoryPath=Path.Combine(dir,"old"),FontSize=24};oldPrefs.Tabs.Add(@"C:\书\a.txt");oldPrefs.Save();
+        var moved=Preferences.Read(Path.Combine(dir,"new"),Path.Combine(dir,"old"));
+        Check(moved.FontSize==24 && moved.Tabs.Count==1 && moved.DirectoryPath==Path.Combine(dir,"new"),"settings from the LeafReader folder are read");
+        moved.FontSize=20;moved.Save();
+        Check(Preferences.Read(Path.Combine(dir,"new"),Path.Combine(dir,"old")).FontSize==20 && Preferences.Read(Path.Combine(dir,"old")).FontSize==24,
+            "settings are then saved to the WRead folder, leaving the old one alone");
         var txt=await Book.Open(Path.Combine(dir,"book.txt"));
         Check(txt.Count>=3 && txt.Pages[0].Body.StartsWith("银杏") && txt.Pages.Last().Heading=="第二章 雨后","GBK TXT chapters and pagination");
         Check(txt.Pages[0].StartsChapter && !txt.Pages[1].StartsChapter,"long chapter continues on pages without a new start");
@@ -127,6 +177,9 @@ class Smoke {
         await Task.Delay(350);Layout(root,1320,775);
         var view=r.UI<ScrollViewer>("Viewport");var pages=r.UI<StackPanel>("Pages");
         Check(pages.Children.Count==1 && pages.Children[0] is Canvas && view.ScrollableHeight>0,"continuous layout on startup");
+        var logo=r.UI<Image>("AppLogo").Source as BitmapSource;
+        Check(logo!=null && logo.PixelWidth==128 && Math.Abs(r.UI<Image>("AppLogo").ActualWidth-35)<1,
+            "app logo loads from the embedded image: "+(logo==null?"none":logo.PixelWidth+" px, shown "+r.UI<Image>("AppLogo").ActualWidth));
         if(args.Length>0)Screenshot(root,Path.Combine(args[0],"day.png"));
         var strip=(Canvas)pages.Children[0];
         Check(strip.Children.Count>=2,"adjacent pages available while scrolling");
@@ -161,8 +214,28 @@ class Smoke {
         Check(bodyBox().FontFamily.Source==(prefs.Serif?Reader.SerifFonts:Reader.SansFonts),"body uses the paired Latin + Chinese font list");
         Fire((Button)r.UI<UniformGrid>("Fonts").Children[1]);Layout(root,1320,775);
         Check(!prefs.Serif && bodyBox().FontFamily.Source==Reader.SansFonts,"sans option switches the body font");
+        Fire((Button)r.UI<UniformGrid>("Fonts").Children[2]);Layout(root,1320,775);
+        Check(r.UI<UniformGrid>("Fonts").Children.Count==3 && prefs.Kai && bodyBox().FontFamily.Source==Reader.KaiFonts,"KaiTi option switches the body font");
+        Check(System.Windows.Media.Fonts.SystemFontFamilies.Any(f=>f.Source=="KaiTi"||f.Source=="STKaiti"),"a KaiTi font is installed");
+        // Interface language: Chinese by default, English with the text-only button
+        var langButton=r.UI<Button>("LangToggle");
+        Check(!r.English && (string)langButton.Content=="EN" && langButton.Content is string && r.UI<TextBlock>("SizeValue")!=null
+            && (string)r.Window.Resources["T.Open"]=="打开文件","Chinese is the default language");
+        Fire(langButton);Layout(root,1320,775);
+        Func<string> optionText=()=>string.Join(",",r.UI<UniformGrid>("Fonts").Children.OfType<Button>().Select(b=>b.Content as string));
+        Check(r.English && prefs.Language=="en" && (string)langButton.Content=="中" && (string)r.Window.Resources["T.Open"]=="Open"
+            && optionText()=="Serif,Sans,Kai" && r.UI<TextBlock>("MeterText").Text.StartsWith("Progress") && r.UI<TextBlock>("ReadingTime").Text.StartsWith("Today"),
+            "the language button switches the interface to English: "+optionText());
+        Check(ReadingTimer.Format(TimeSpan.FromMinutes(65))=="1 h 05 min","English time format");
+        // Every text in the layout comes from the language table, so nothing is left in Chinese.
+        var chinese=new System.Text.RegularExpressions.Regex("[\u4e00-\u9fff]");
+        // The language button's own tip is written in the language it switches to, so a reader who cannot read the current one finds it.
+        var leftover=UiText.All.Where(row=>row[0]!="LangTip" && chinese.IsMatch(row[2])).Select(row=>row[0]).ToList();
+        Check(leftover.Count==0 && UiText.All.All(row=>r.Window.Resources["T."+row[0]] as string==row[2]),"every interface text has an English version: "+string.Join(",",leftover));
+        Fire(langButton);Layout(root,1320,775);
+        Check(!r.English && prefs.Language=="zh" && (string)r.Window.Resources["T.Open"]=="打开文件" && optionText()=="宋体,黑体,楷体","switching back restores Chinese");
         Fire((Button)r.UI<UniformGrid>("Fonts").Children[0]);Layout(root,1320,775);
-        Check(prefs.Serif && bodyBox().FontFamily.Source==Reader.SerifFonts,"serif option switches back");
+        Check(prefs.Serif && !prefs.Kai && bodyBox().FontFamily.Source==Reader.SerifFonts,"serif option switches back");
         Fire((Button)r.UI<UniformGrid>("Spacing").Children[1]);
         // Word-style zoom
         r.ChangeZoom(10);int z1=prefs.Zoom;
@@ -240,6 +313,55 @@ class Smoke {
         Check(last.Page==2 && last.Marks.Contains(2) && restored.Theme==2,"persistent progress bookmarks and theme");
         await r.Load(Path.Combine(dir,"book.epub"));await r.Load(Path.Combine(dir,"book.txt"));Layout(root,1320,775);
         Check(r.UI<TextBox>("PageEntry").Text=="3","reopen resumes current page");
+        // Selection across pages (book.txt: one long chapter over pages 0 and 1, then chapter two on page 2)
+        r.Go(0);Layout(root,1320,775);await Task.Delay(50);Layout(root,1320,775);
+        var b0=txt.Pages[0].Body;var b1=txt.Pages[1].Body;
+        int ch2=txt.Pages.FindIndex(1,pg=>pg.StartsChapter);
+        r.Selection.Select(new TextSpot(0,1,b0.Length-5),new TextSpot(ch2,1,2));Layout(root,1320,775);
+        Check(ch2>1 && r.Selection.Text==b0.Substring(b0.Length-5)+"\n"+string.Concat(txt.Pages.Skip(1).Take(ch2-1).Select(pg=>pg.Body+"\n"))
+            +txt.Pages[ch2].Heading+"\n"+txt.Pages[ch2].Body.Substring(0,2),
+            "selection across pages joins each page's part, including the next chapter title: "+r.Selection.Text.Length);
+        r.Selection.Select(new TextSpot(1,1,3),new TextSpot(0,1,b0.Length-4));
+        Check(r.Selection.Text==b0.Substring(b0.Length-4)+"\n"+b1.Substring(0,3),"selection dragged upwards reads in page order");
+        Func<int,TextBox> livePageBody=n=>((Canvas)pages.Children[0]).Children.OfType<Border>().Where(p=>p.Tag is int && (int)p.Tag==n)
+            .SelectMany(p=>((StackPanel)p.Child).Children.OfType<TextBox>()).FirstOrDefault(t=>(string)t.Tag=="body");
+        var marks0=SelectionMarks.Of(livePageBody(0));var marks1=SelectionMarks.Of(livePageBody(1));
+        Check(marks0!=null && marks0.Start==b0.Length-4 && marks0.End==b0.Length && marks1!=null && marks1.Start==0 && marks1.End==3,"both pages show their part of the selection");
+        // The painted lines must sit on the selected text, including with the reader's line spacing.
+        var tb0=livePageBody(0);
+        Func<TextBox,int,int,bool> onText=(box,from,to)=>{
+            var runs=TextRuns.Of(box,from,to,false).ToList();
+            Rect firstChar=box.GetRectFromCharacterIndex(from),lastChar=box.GetRectFromCharacterIndex(to-1);
+            double c1=firstChar.Top+firstChar.Height/2,c2=lastChar.Top+lastChar.Height/2;
+            return runs.Count>0 && runs[0].Top<=c1 && runs[0].Bottom>=c1 && runs[runs.Count-1].Top<=c2 && runs[runs.Count-1].Bottom>=c2
+                && Math.Abs(runs[0].Left-firstChar.Left)<1;
+        };
+        Check(onText(tb0,b0.Length-300,b0.Length) && onText(tb0,b0.Length-4,b0.Length) && onText(tb0,40,90),"selection marks are drawn on the selected lines");
+        var searchRuns=TextRuns.Of(tb0,b0.Length-300,b0.Length-298).ToList();
+        Rect hitAt=tb0.GetRectFromCharacterIndex(b0.Length-300);
+        Check(searchRuns.Count==1 && searchRuns[0].Top<=hitAt.Top+hitAt.Height/2 && searchRuns[0].Bottom>=hitAt.Top+hitAt.Height/2,"search marks are drawn on the matched text");
+        livePageBody(1).Focus();
+        Check(System.Windows.Input.ApplicationCommands.Copy.CanExecute(null,livePageBody(1)),"copy is available for a selection across pages");
+        System.Windows.Input.ApplicationCommands.Copy.Execute(null,livePageBody(1));
+        string crossCopied=null;
+        for(int i=0;i<20 && crossCopied==null;i++){ try{crossCopied=Clipboard.GetText();}catch(System.Runtime.InteropServices.COMException){} if(crossCopied==null)await Task.Delay(50); }
+        Check(crossCopied==b0.Substring(b0.Length-4)+"\n"+b1.Substring(0,3),"Ctrl+C copies text from both pages");
+        Fire((Button)r.UI<UniformGrid>("Spacing").Children[1]);Layout(root,1320,775);await Task.Delay(80);Layout(root,1320,775);
+        Check(SelectionMarks.Of(livePageBody(0))!=null,"the selection is repainted when pages are rebuilt");
+        r.Selection.Clear();
+        Check(!r.Selection.Active && SelectionMarks.Of(livePageBody(0))==null && !System.Windows.Input.ApplicationCommands.Copy.CanExecute(null,livePageBody(1)),"clearing removes the marks");
+        // Opening files from inside the app
+        Check(r.DialogFolder==dir,"the open dialog starts in the current document's folder: "+r.DialogFolder);
+        int tabsBefore=r.TabCount;
+        var drop=new System.Collections.Specialized.StringCollection();drop.Add(Path.Combine(dir,"book.epub"));
+        await Retry(()=>Clipboard.SetFileDropList(drop));
+        Check(await r.PasteOpen() && r.Window.Title.StartsWith("测试书"),"Ctrl+V opens a file copied in Explorer");
+        await Retry(()=>Clipboard.SetText("\""+Path.Combine(dir,"book.txt")+"\""));
+        Check(await r.PasteOpen() && r.Window.Title.StartsWith("book"),"Ctrl+V opens a pasted file path");
+        await Retry(()=>Clipboard.SetText("not a path"));
+        Check(!await r.PasteOpen(),"pasting other text does nothing");
+        // Back to where the later tab checks expect this book to be.
+        r.Go(2);Layout(root,1320,775);
         var titles=((Canvas)pages.Children[0]).Children.OfType<FrameworkElement>().SelectMany(p=>Descendants(p)).OfType<TextBox>()
             .Where(t=>t.FontWeight==FontWeights.Bold).Select(t=>t.Text).ToList();
         Check(titles.Count==titles.Distinct().Count() && titles.Count<((Canvas)pages.Children[0]).Children.Count,
@@ -309,6 +431,45 @@ class Smoke {
         Fire((Button)r.UI<UniformGrid>("Layouts").Children[0]);Layout(root,1320,775);
         r.CloseSearch();Layout(root,1320,775);
         Check(!r.SearchOpen && pageBoxes().All(b=>MatchMarks.Of(b)==null),"closing search clears the highlight");
+        // Tabs
+        var tabBar=r.UI<StackPanel>("Tabs");
+        Check(r.TabCount==4 && string.Join("|",r.TabTitles)=="book|book|测试书|many" && r.TabIndex==3 && tabBar.Children.Count==4,
+            "each opened document has a tab; the sample was replaced: "+string.Join("|",r.TabTitles));
+        prefs.Remember=false;
+        r.Go(5);Layout(root,1320,775);
+        r.ActivateTab(1);Layout(root,1320,775);
+        Check(r.Window.Title.StartsWith("book") && r.UI<TextBox>("PageEntry").Text=="3","switching tabs shows that document at its page");
+        r.ActivateTab(3);Layout(root,1320,775);
+        Check(r.UI<TextBox>("PageEntry").Text=="6","each tab keeps its own reading position");
+        prefs.Remember=true;
+        var click=new System.Windows.Input.MouseButtonEventArgs(System.Windows.Input.Mouse.PrimaryDevice,0,System.Windows.Input.MouseButton.Left);
+        click.RoutedEvent=UIElement.MouseLeftButtonUpEvent;((UIElement)tabBar.Children[2]).RaiseEvent(click);Layout(root,1320,775);
+        Check(r.TabIndex==2 && r.Window.Title.StartsWith("测试书"),"clicking a tab switches to it");
+        await r.Load(Path.Combine(dir,"book.txt"));
+        Check(r.TabCount==4 && r.TabIndex==1,"opening an open file switches to its tab");
+        foreach(var name in new[]{"甲","乙"})File.WriteAllText(Path.Combine(dir,name+".txt"),"第一章 "+name+"\n正文。",Encoding.UTF8);
+        await r.Open(new[]{Path.Combine(dir,"甲.txt"),Path.Combine(dir,"乙.txt")});Layout(root,1320,775);
+        Check(r.TabCount==6 && r.TabIndex==5 && r.Window.Title.StartsWith("乙"),"dropping several files opens a tab for each");
+        r.NextTab(1);Check(r.TabIndex==0,"next tab wraps around");
+        r.NextTab(-1);Check(r.TabIndex==5,"previous tab wraps around");
+        r.ActivateTab(4);r.CloseTab(4);Layout(root,1320,775);
+        Check(r.TabCount==5 && r.TabIndex==4 && r.Window.Title.StartsWith("乙") && tabBar.Children.Count==5,"closing a tab shows its neighbour");
+        r.CloseTab(0);
+        Check(r.TabCount==4 && r.TabIndex==3 && r.Window.Title.StartsWith("乙"),"closing another tab keeps the current one");
+        while(r.TabCount>1)r.CloseTab(0);
+        r.CloseTab(0);Layout(root,1320,775);
+        Check(r.TabCount==1 && r.Window.Title.StartsWith("草木观察手记"),"closing the last tab shows the sample book");
+        await r.Load(Path.Combine(dir,"book.txt"));await r.Load(Path.Combine(dir,"book.epub"));Layout(root,1320,775);
+        Check(r.TabCount==2,"first document replaces the sample tab again");
+        Func<bool> savedTabs=()=>{var t=Preferences.Read(dir).Tabs;return t.Count==2 && t[0].EndsWith("book.txt") && t[1].EndsWith("book.epub");};
+        for(int i=0;i<60 && !savedTabs();i++)await Task.Delay(50);
+        Check(savedTabs(),"open tabs are saved");
+        var reopened=Program.Startup(new string[0],Preferences.Read(dir));
+        reopened.Window.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent,reopened.Window));
+        for(int i=0;i<80 && reopened.TabCount<2;i++)await Task.Delay(50);
+        Check(reopened.TabCount==2 && string.Join("|",reopened.TabTitles)=="book|测试书" && reopened.Window.Title.StartsWith("测试书"),
+            "tabs reopen on the next start, showing the last one read: "+string.Join("|",reopened.TabTitles));
+        reopened.Window.Close();
         Fire(r.UI<Button>("NavToggle"));Fire(r.UI<Button>("CloseSettings"));
         Layout(root,660,480);await Task.Delay(260);Layout(root,660,480);
         Check(view.ViewportWidth>500 && view.ScrollableWidth<2,"compact window fits text without horizontal scrolling");
@@ -316,6 +477,47 @@ class Smoke {
         var shown=new Reader(Preferences.Read(dir));shown.Window.Show();await Task.Delay(200);
         shown.OpenSearch();await Task.Delay(50);
         Check(shown.UI<TextBox>("SearchBox").IsKeyboardFocused,"search box takes the cursor when opened");
+        shown.Window.Activate();await Task.Delay(50);
+        Check(shown.Window.IsActive && !shown.ShouldCountTime && !shown.Timer.Running,"sample book is not timed");
+        await shown.Load(Path.Combine(dir,"book.txt"));shown.Window.Activate();await Task.Delay(50);
+        Check(shown.ShouldCountTime && shown.Timer.Running,"open document in the front window is timed");
+        Check(shown.UI<TextBlock>("ReadingTime").Text.StartsWith("今日阅读"),"reading time shown in the status bar");
+        var countBox=shown.UI<CheckBox>("CountTime");
+        Check(countBox.IsChecked==true,"reading time is on by default");
+        countBox.IsChecked=false;Fire(countBox);
+        Check(shown.UI<TextBlock>("ReadingTime").Visibility==Visibility.Collapsed && shown.UI<Border>("ReadingTimeRule").Visibility==Visibility.Collapsed,"turning reading time off hides it");
+        countBox.IsChecked=true;Fire(countBox);
+        Check(shown.UI<TextBlock>("ReadingTime").Visibility==Visibility.Visible,"turning it back on shows it");
+        shown.Window.WindowState=WindowState.Minimized;await Task.Delay(50);
+        Check(!shown.ShouldCountTime && !shown.Timer.Running,"minimized window is not timed");
+        shown.Window.WindowState=WindowState.Normal;shown.Window.Activate();await Task.Delay(50);
+        Check(shown.Timer.Running,"timing resumes when the window is back in front");
+        Check(!r.Window.IsActive && !r.ShouldCountTime,"a window that is not in front is not timed");
+        // Eye-rest reminder
+        var restCard=shown.UI<Grid>("RestOverlay");
+        // The reminder only comes while the window is in front; another window on the desktop may have taken focus.
+        shown.Window.Activate();await Task.Delay(100);
+        shown.Timer.SinceBreak=Reader.RestEvery;await Task.Delay(1300);
+        if(!shown.RestOpen && !shown.Window.IsActive){Console.WriteLine("NOTE window not in front; opening the reminder directly");shown.ShowRest();}
+        Check(shown.RestOpen && restCard.Visibility==Visibility.Visible && shown.RestStage=="intro" && !shown.Timer.Running
+            && shown.UI<TextBlock>("RestMessage").Text.Contains("30 分钟") && shown.UI<ScrollViewer>("Viewport").Effect is System.Windows.Media.Effects.BlurEffect,
+            "reminder appears after 30 minutes of reading, pauses the timer and blurs the page");
+        shown.SnoozeRest();await Task.Delay(400);
+        // Whether the window is in front depends on the desktop, so check only that the reminder no longer holds the timer.
+        Check(!shown.RestOpen && restCard.Visibility==Visibility.Collapsed && shown.UI<ScrollViewer>("Viewport").Effect==null && shown.Timer.Running==shown.Window.IsActive
+            && Math.Abs((shown.Timer.SinceBreak-(Reader.RestEvery-Reader.RestSnooze)).TotalSeconds)<3,"snooze closes it and reminds again in 5 minutes: "+shown.Timer.SinceBreak);
+        Reader.RestSeconds=1;
+        shown.ShowRest();shown.StartRest();
+        Check(shown.RestStage=="countdown" && shown.UI<TextBlock>("RestCount").Text=="1","rest countdown starts");
+        for(int i=0;i<60 && shown.RestStage!="done";i++)await Task.Delay(50);
+        Check(shown.RestStage=="done" && shown.Timer.SinceBreak==TimeSpan.Zero && shown.RestOpen,"finishing the countdown resets the break time");
+        shown.CloseRest(true);
+        // Whether the window is in front depends on the desktop, so check only that the reminder no longer holds the timer.
+        Check(!shown.RestOpen && shown.ShouldCountTime==shown.Window.IsActive && shown.Timer.Running==shown.Window.IsActive,"continue reading closes the reminder and lets the timer run");
+        shown.Timer.SinceBreak=Reader.RestEvery;shown.UI<CheckBox>("RestReminder").IsChecked=false;
+        Fire(shown.UI<CheckBox>("RestReminder"));await Task.Delay(1300);
+        Check(!shown.RestOpen,"the reminder can be turned off");
+        Reader.RestSeconds=20;
         shown.Window.Close();
     }
     [STAThread] static int Main(string[] args) {

@@ -1,0 +1,5 @@
+# Shell scripts run on macOS and Linux build machines and must keep LF line endings.
+*.sh text eol=lf
+*.png binary
+*.ico binary
+*.exe binary

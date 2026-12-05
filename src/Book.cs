@@ -6,15 +6,11 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
-using System.Windows.Media.Imaging;
 using System.Xml;
 using System.Xml.Linq;
 using System.Xml.Serialization;
-using Windows.Data.Pdf;
-using Windows.Storage;
-using Windows.Storage.Streams;
 
-namespace LeafReader {
+namespace WRead {
     public class LeafPage {
         public string Heading, Body;
         public bool StartsChapter;
@@ -24,11 +20,11 @@ namespace LeafReader {
         public int Page, Start;
         public bool InHeading;
     }
-    public class Book {
+    // A document: its pages of text, or a PDF. PDF loading and rendering are per platform (PdfWindows.cs, and the macOS app).
+    public partial class Book {
         public string Key, Title, Type;
         public List<LeafPage> Pages = new List<LeafPage>();
-        public PdfDocument Pdf;
-        public int Count { get { return Pdf == null ? Pages.Count : (int)Pdf.PageCount; } }
+        public int Count { get { return IsPdf ? PdfPageCount : Pages.Count; } }
         public bool IsSample { get { return Key == "@field-notes"; } }
         public static Book Sample() {
             var book = new Book { Key = "@field-notes", Title = "草木观察手记", Type = "示例读本" };
@@ -42,17 +38,17 @@ namespace LeafReader {
             var book = new Book { Key = Path.GetFullPath(path), Title = Path.GetFileNameWithoutExtension(path), Type = Path.GetExtension(path).TrimStart('.').ToUpperInvariant() };
             switch (book.Type) {
                 case "PDF":
-                    book.Pdf = await WinRT.Wait(PdfDocument.LoadFromFileAsync(await WinRT.Wait(StorageFile.GetFileFromPathAsync(book.Key))));
+                    await book.OpenPdf(book.Key);
                     break;
                 case "TXT": await Task.Run(() => book.ReadText(path)); break;
                 case "EPUB": await Task.Run(() => book.ReadEpub(path)); break;
-                default: throw new InvalidDataException("请选择 PDF、EPUB 或 TXT 文件。");
+                default: throw new InvalidDataException(Lang.L("请选择 PDF、EPUB 或 TXT 文件。", "Please choose a PDF, EPUB or TXT file."));
             }
-            if (book.Count == 0) throw new InvalidDataException("文档中没有可阅读的页面或文字。");
+            if (book.Count == 0) throw new InvalidDataException(Lang.L("文档中没有可阅读的页面或文字。", "The document has no pages or text to read."));
             return book;
         }
         void ReadText(string path) {
-            if (new FileInfo(path).Length > 40L * 1024 * 1024) throw new InvalidDataException("TXT 文件超过 40 MB。");
+            if (new FileInfo(path).Length > 40L * 1024 * 1024) throw new InvalidDataException(Lang.L("TXT 文件超过 40 MB。", "The TXT file is larger than 40 MB."));
             byte[] bytes = File.ReadAllBytes(path);
             string content;
             try {
@@ -80,7 +76,7 @@ namespace LeafReader {
         }
         static XDocument ReadXml(ZipArchive zip, string name) {
             var entry = zip.GetEntry(name);
-            if (entry == null || entry.Length > 12 * 1024 * 1024) throw new InvalidDataException("EPUB 缺少内容文件，或章节过大。");
+            if (entry == null || entry.Length > 12 * 1024 * 1024) throw new InvalidDataException(Lang.L("EPUB 缺少内容文件，或章节过大。", "The EPUB is missing a content file, or a chapter is too large."));
             using (var stream = entry.Open())
             using (var xml = XmlReader.Create(stream, new XmlReaderSettings { DtdProcessing = DtdProcessing.Ignore, XmlResolver = null, MaxCharactersInDocument = 12000000 })) return XDocument.Load(xml);
         }
@@ -88,7 +84,7 @@ namespace LeafReader {
         void ReadEpub(string path) {
             using (var zip = ZipFile.OpenRead(path)) {
                 var root = ReadXml(zip, "META-INF/container.xml").Descendants().FirstOrDefault(x => x.Name.LocalName == "rootfile");
-                if (root == null) throw new InvalidDataException("无法找到 EPUB 的书籍目录。");
+                if (root == null) throw new InvalidDataException(Lang.L("无法找到 EPUB 的书籍目录。", "Cannot find the EPUB's table of contents."));
                 string package = Attr(root, "full-path");
                 var opf = ReadXml(zip, package);
                 var title = opf.Descendants().FirstOrDefault(x => x.Name.LocalName == "title");
@@ -102,7 +98,7 @@ namespace LeafReader {
                     string name = Uri.UnescapeDataString(uri.AbsolutePath.Substring(1));
                     var member = zip.GetEntry(name);
                     total += member == null ? 0 : member.Length;
-                    if (total > 64L * 1024 * 1024) throw new InvalidDataException("EPUB 的正文超过 64 MB。");
+                    if (total > 64L * 1024 * 1024) throw new InvalidDataException(Lang.L("EPUB 的正文超过 64 MB。", "The EPUB text is larger than 64 MB."));
                     var chapter = ReadXml(zip, name);
                     var body = chapter.Descendants().FirstOrDefault(x => x.Name.LocalName == "body");
                     if (body == null) continue;
@@ -118,10 +114,10 @@ namespace LeafReader {
             }
         }
         // Case-insensitive matches in reading order: a page's chapter title (shown on its first page) before its text.
-        // PDF pages are images from the system renderer, which gives no text to search.
+        // PDF pages are drawn as images, so there is no text to search.
         public List<SearchHit> Find(string query, int max) {
             var hits = new List<SearchHit>();
-            if (Pdf != null || string.IsNullOrEmpty(query)) return hits;
+            if (IsPdf || string.IsNullOrEmpty(query)) return hits;
             for (int n = 0; n < Pages.Count && hits.Count < max; n++) {
                 if (Pages[n].StartsChapter) Scan(hits, n, true, Pages[n].Heading, query, max);
                 Scan(hits, n, false, Pages[n].Body, query, max);
@@ -132,45 +128,6 @@ namespace LeafReader {
             for (int i = text.IndexOf(query, StringComparison.OrdinalIgnoreCase); i >= 0 && hits.Count < max;
                  i = text.IndexOf(query, i + query.Length, StringComparison.OrdinalIgnoreCase))
                 hits.Add(new SearchHit { Page = page, Start = i, InHeading = heading });
-        }
-        public async Task<BitmapSource> RenderPdf(int index, int width) {
-            using (var page = Pdf.GetPage((uint)index))
-            using (var stream = new InMemoryRandomAccessStream()) {
-                double ratio = page.Size.Height / Math.Max(1, page.Size.Width);
-                uint pixels = (uint)Math.Max(1, Math.Min(Math.Min(4096, width), 4096 / Math.Max(0.01, ratio)));
-                await WinRT.Wait(page.RenderToStreamAsync(stream, new PdfPageRenderOptions { DestinationWidth = pixels }));
-                byte[] png = new byte[stream.Size];
-                using (var reader = new DataReader(stream.GetInputStreamAt(0))) {
-                    await WinRT.Wait(reader.LoadAsync((uint)png.Length));
-                    reader.ReadBytes(png);
-                }
-                using (var input = new MemoryStream(png)) {
-                    var bitmap = new BitmapImage(); bitmap.BeginInit(); bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                    bitmap.StreamSource = input; bitmap.EndInit(); bitmap.Freeze(); return bitmap;
-                }
-            }
-        }
-    }
-    // Await WinRT operations without System.Runtime.WindowsRuntime, so the app builds
-    // against the metadata in System32\WinMetadata when the Windows SDK is not installed.
-    static class WinRT {
-        public static Task<T> Wait<T>(Windows.Foundation.IAsyncOperation<T> operation) {
-            var done = new TaskCompletionSource<T>();
-            operation.Completed = (op, status) => {
-                if (status == Windows.Foundation.AsyncStatus.Completed) done.TrySetResult(op.GetResults());
-                else if (status == Windows.Foundation.AsyncStatus.Error) done.TrySetException(op.ErrorCode);
-                else done.TrySetCanceled();
-            };
-            return done.Task;
-        }
-        public static Task Wait(Windows.Foundation.IAsyncAction action) {
-            var done = new TaskCompletionSource<bool>();
-            action.Completed = (op, status) => {
-                if (status == Windows.Foundation.AsyncStatus.Completed) { op.GetResults(); done.TrySetResult(true); }
-                else if (status == Windows.Foundation.AsyncStatus.Error) done.TrySetException(op.ErrorCode);
-                else done.TrySetCanceled();
-            };
-            return done.Task;
         }
     }
     public class History {
@@ -183,12 +140,25 @@ namespace LeafReader {
         public double LineHeight = 1.85;
         public double NavWidth; // 0 = default width for the window size
         public List<History> Recent = new List<History>();
-        [XmlIgnore] public string DirectoryPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LeafReader");
-        public static Preferences Read(string directory = null) {
+        public List<string> Tabs = new List<string>(); // open documents, in tab order
+        public string ReadingDay; // yyyy-MM-dd of the reading day, which starts at 2:00
+        public double ReadingSeconds; // time read on that day
+        public bool RestReminder = true; // remind to rest the eyes every 30 minutes of reading
+        public bool CountTime = true; // count and show today's reading time
+        public bool Kai; // body text in KaiTi; overrides Serif
+        public string Language = "zh"; // interface language: "zh" (default) or "en"
+        static readonly string AppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        [XmlIgnore] public string DirectoryPath = Path.Combine(AppData, "WRead");
+        // Settings from before the app was renamed from LeafReader. Read once; saving writes to the new folder.
+        public static string LegacyDirectory = Path.Combine(AppData, "LeafReader");
+        public static Preferences Read(string directory = null, string legacy = null) {
             var defaults = new Preferences();
             if (directory != null) defaults.DirectoryPath = directory;
+            if (directory == null) legacy = LegacyDirectory;
+            string file = Path.Combine(defaults.DirectoryPath, "reader.xml");
+            if (legacy != null && !File.Exists(file)) file = Path.Combine(legacy, "reader.xml");
             try {
-                using (var f = File.OpenRead(Path.Combine(defaults.DirectoryPath, "reader.xml"))) {
+                using (var f = File.OpenRead(file)) {
                     var loaded = (Preferences)new XmlSerializer(typeof(Preferences)).Deserialize(f);
                     loaded.DirectoryPath = defaults.DirectoryPath;
                     return loaded;

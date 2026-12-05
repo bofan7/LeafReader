@@ -4,7 +4,7 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 
-namespace LeafReader {
+namespace WRead {
     // Keep page positions for the entire book, but materialize only the visible neighborhood.
     sealed class PageStrip : Canvas {
         const double Gap = 14;

@@ -13,15 +13,24 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
-namespace LeafReader {
+namespace WRead {
     public class NavItem {
         public int Page { get; set; }
         public string Number { get; set; }
         public string Label { get; set; }
+    }
+    // An open document: its book, where it was being read, and its header in the tab bar.
+    sealed class DocTab {
+        public Book Book;
+        public int Page = -1; // -1 until first shown; then the position to return to
+        public double Offset;
+        public Border Header;
     }
     public class Reader {
         public readonly Window Window;
@@ -54,19 +63,52 @@ namespace LeafReader {
         string searchedQuery;
         Book searchedBook;
         readonly DispatcherTimer searchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        readonly List<DocTab> tabs = new List<DocTab>();
+        DocTab tab;
+        public int TabCount { get { return tabs.Count; } }
+        public int TabIndex { get { return tabs.IndexOf(tab); } }
+        public IEnumerable<string> TabTitles { get { return tabs.Select(t=>t.Book.Title); } }
+        public readonly ReadingTimer Timer;
+        public readonly PageSelection Selection;
+        // Copies the selection across pages. Clipboard managers can hold the clipboard for a moment, so retry briefly.
+        public void CopySelection() {
+            string text=Selection.Text;
+            if(text.Length==0) return;
+            for(int i=0;i<10;i++) {
+                try { Clipboard.SetDataObject(text,true); return; }
+                catch(System.Runtime.InteropServices.COMException) { System.Threading.Thread.Sleep(30); }
+            }
+        }
+        readonly DispatcherTimer clockTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        int unsavedSeconds;
+        // Eye-rest reminder: after RestEvery of reading, suggest looking away for RestSeconds.
+        public static readonly TimeSpan RestEvery = TimeSpan.FromMinutes(30), RestSnooze = TimeSpan.FromMinutes(5);
+        public static int RestSeconds = 20;
+        readonly DispatcherTimer restTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
+        readonly System.Diagnostics.Stopwatch restWatch = new System.Diagnostics.Stopwatch();
+        bool restOpen;
+        public bool RestOpen { get { return restOpen; } }
+        public string RestStage { get; private set; } // "intro", "countdown" or "done"
         public bool IsFullScreen { get { return fullScreen; } }
         static readonly string[][] palettes = {
-            new [] {"#F9FAF4","#303830","#566254","#DFE2D6","#365F45","#E3ECD9","#EEF0E7","#E6E9DE","#FBF9EF"},
-            new [] {"#FAF7EF","#382F24","#6D624F","#DFD8C8","#6B5831","#EDE4CB","#F1ECE0","#E7E1D3","#F9F2E0"},
+            // Taken from the WRead logo: wine red #6F212B on cream #FDF3E0, with warm neutrals.
+            // Surface, Ink, Muted, Line, Accent, Tint, Well, Desk, Paper
+            new [] {"#FBF8F4","#2B2023","#76696B","#E7DDD8","#6F212B","#F4E4E3","#F3EDE8","#EDE6E0","#FFFDFA"},
+            new [] {"#FBF4E7","#3A2A24","#7C6A5A","#E8D9C3","#7A2832","#F2DFD3","#F4EADA","#ECE1CE","#FDF3E0"},
+            // Night keeps the original green palette.
             new [] {"#242A26","#D8D8C7","#ACB5A7","#414A40","#BCD3A9","#354837","#303830","#1C211D","#2B302B"}
         };
         static readonly string[] keys = { "Surface","Ink","Muted","Line","Accent","Tint","Well","Desk","Paper" };
-        static readonly string[] themeNames = { "日间","暖纸","夜间" };
+        static string[] ThemeNames { get { return new[]{ L("日间","Day"),L("暖纸","Sepia"),L("夜间","Night") }; } }
         static readonly string[] chapterNumbers = { "一", "二", "三", "四" };
 
         public Reader(Preferences preferences) {
             pref = preferences;
             using (var s = typeof(Reader).Assembly.GetManifestResourceStream("Window.xaml")) Window = (Window)XamlReader.Load(s);
+            using (var s = typeof(Reader).Assembly.GetManifestResourceStream("Logo.png")) {
+                var logo = new BitmapImage(); logo.BeginInit(); logo.StreamSource = s; logo.CacheOption = BitmapCacheOption.OnLoad; logo.EndInit(); logo.Freeze();
+                UI<Image>("AppLogo").Source = logo;
+            }
             Window.Width = Math.Min(Window.Width, SystemParameters.WorkArea.Width);
             Window.Height = Math.Min(Window.Height, SystemParameters.WorkArea.Height);
             navOpen = Window.Width >= 840; settingsOpen = Window.Width >= 1050;
@@ -75,9 +117,45 @@ namespace LeafReader {
             if (pref.Zoom < -2 || pref.Zoom > 0) pref.Zoom = Clamp(pref.Zoom,MinZoom,MaxZoom);
             if (!(pref.LineHeight >= 1.35 && pref.LineHeight <= 2.4)) pref.LineHeight = 1.85;
             if (!(pref.NavWidth >= NavMin && pref.NavWidth <= NavMax)) pref.NavWidth = 0;
-            ApplyPalette(); Wire(); SetBook(Book.Sample());
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            Timer=new ReadingTimer(pref,()=>DateTime.Now,()=>watch.Elapsed);
+            Selection=new PageSelection(UI<StackPanel>("Pages"),UI<ScrollViewer>("Viewport"),()=>book,
+                ()=>LivePages().Where(p=>p.Tag is int).SelectMany(PageTexts).ToList(),()=>Brush("Accent"));
+            // Ctrl+C copies a selection that spans pages; the focused page box alone would only have its own part.
+            CommandManager.AddPreviewCanExecuteHandler(Window,(s,e)=>{
+                if(e.Command==ApplicationCommands.Copy && Selection.Active) { e.CanExecute=true; e.Handled=true; }
+            });
+            CommandManager.AddPreviewExecutedHandler(Window,(s,e)=>{
+                if(e.Command==ApplicationCommands.Copy && Selection.Active) { CopySelection(); e.Handled=true; }
+                else if(e.Command==ApplicationCommands.SelectAll) Selection.Clear();
+            });
+            ApplyLanguage(); ApplyPalette(); Wire(); OpenTab(Book.Sample(),true);
         }
         public T UI<T>(string name) where T : class { return (T)Window.FindName(name); }
+        static string L(string zh,string en) { return Lang.L(zh,en); }
+        public bool English { get { return Lang.English; } }
+        string TypeLabel { get { return book.IsSample?L("示例读本","Sample"):book.Type; } }
+        static string PageName(int n) { return L("第 "+(n+1)+" 页","Page "+(n+1)); }
+        // Sets the interface text for the chosen language; Window.xaml picks it up through the T.* resources.
+        void ApplyLanguage() {
+            Lang.English=pref.Language=="en";
+            foreach(var row in UiText.All) Window.Resources["T."+row[0]]=Lang.English?row[2]:row[1];
+            UI<Button>("LangToggle").Content=Lang.English?"中":"EN";
+        }
+        public void SetLanguage(bool english) {
+            pref.Language=english?"en":"zh";
+            ApplyLanguage();
+            // Text built in code is redrawn: options, status, contents, tabs, search and the rest reminder.
+            UI<TextBlock>("BookMeta").Text=TypeLabel+"  ·  "+book.Count+L(" 页"," pages");
+            UpdateView(); BuildNav(); StyleTabs(); SearchStatus(); ShowReadingTime(); FullScreenText();
+            if(restOpen) {
+                SetRestStage(RestStage);
+                int minutes=Math.Max(1,(int)Math.Round(Timer.SinceBreak.TotalMinutes));
+                UI<TextBlock>("RestMessage").Text=L("你已经连续阅读了 "+minutes+" 分钟。","You have been reading for "+minutes+" minutes.");
+                UI<Button>("RestStart").Content=L("开始休息 "+RestSeconds+" 秒","Rest for "+RestSeconds+" s");
+            }
+            SaveSoon();
+        }
         static int Clamp(int n,int min,int max) { return Math.Max(min,Math.Min(n,max)); }
         Brush Brush(string key) { return (Brush)Window.Resources[key]; }
         static Brush ColorBrush(string value) { return new SolidColorBrush((Color)ColorConverter.ConvertFromString(value)); }
@@ -121,6 +199,7 @@ namespace LeafReader {
             Click("ZoomIn", () => ChangeZoom(10)); Click("ZoomOut", () => ChangeZoom(-10));
             Click("ZoomMenu", () => ZoomOptions("ZoomMenu")); Click("ZoomPercent", () => ZoomOptions("ZoomPercent"));
             Click("FullScreen", ToggleFullScreen); Click("FullScreenBar", ToggleFullScreen);
+            Click("LangToggle", () => SetLanguage(!Lang.English));
             UI<Slider>("ZoomSlider").ValueChanged += (s,e) => {
                 if (syncingSlider) return;
                 int z = SliderToZoom(e.NewValue);
@@ -167,7 +246,11 @@ namespace LeafReader {
             };
             Window.PreviewKeyDown += Keys;
             Window.DragOver += (s,e) => { e.Effects=e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None; e.Handled=true; };
-            Window.Drop += async (s,e) => { var paths=e.Data.GetData(DataFormats.FileDrop) as string[]; if(paths!=null && paths.Length>0) await Load(paths[0]); };
+            Window.Drop += async (s,e) => { var paths=e.Data.GetData(DataFormats.FileDrop) as string[]; if(paths!=null) await Open(paths); };
+            // The wheel scrolls the tab bar sideways.
+            UI<ScrollViewer>("TabScroll").PreviewMouseWheel += (s,e) => {
+                var v=(ScrollViewer)s; v.ScrollToHorizontalOffset(v.HorizontalOffset-e.Delta/120.0*60); e.Handled=true;
+            };
             resizeTimer.Tick += delegate { resizeTimer.Stop(); Render(); };
             saveTimer.Tick += delegate { saveTimer.Stop(); Save(); };
             Window.SizeChanged += (s,e) => { if (e.WidthChanged) Panels(); QueueRender(); };
@@ -207,19 +290,43 @@ namespace LeafReader {
                 else viewport.ScrollToVerticalOffset(viewport.VerticalOffset+remaining*.35);
             };
             viewport.PreviewMouseDown+=delegate {wheelTimer.Stop();};viewport.PreviewTouchDown+=delegate {wheelTimer.Stop();};
-            Window.Closed += delegate { wheelTimer.Stop();saveTimer.Stop(); resizeTimer.Stop(); ++renderVersion; Save(); };
+            // Reading time runs only while a document is open and the window is in front.
+            Window.Activated += delegate { UpdateTimer(); };
+            Window.Deactivated += delegate { UpdateTimer(); };
+            Window.StateChanged += delegate { UpdateTimer(); };
+            Click("RestStart", StartRest); Click("RestLater", SnoozeRest);
+            Click("RestClose", () => CloseRest(true)); Click("RestDone", () => CloseRest(true));
+            restTimer.Tick += delegate { TickRest(); };
+            var countCheck=UI<CheckBox>("CountTime"); countCheck.IsChecked=pref.CountTime;
+            countCheck.Click += delegate { Timer.Flush(); pref.CountTime=countCheck.IsChecked==true; ShowReadingTime(); SaveSoon(); };
+            var restCheck=UI<CheckBox>("RestReminder"); restCheck.IsChecked=pref.RestReminder;
+            restCheck.Click += delegate { pref.RestReminder=restCheck.IsChecked==true; SaveSoon(); };
+            clockTimer.Tick += delegate {
+                Timer.Flush(); ShowReadingTime();
+                if(pref.RestReminder && !restOpen && Timer.Running && Timer.SinceBreak>=RestEvery) ShowRest();
+                // Save every half minute of reading so a crash loses little.
+                if(Timer.Running && ++unsavedSeconds>=30) { unsavedSeconds=0; SaveSoon(); }
+            };
+            clockTimer.Start();
+            Window.Closed += delegate { Timer.Update(false); clockTimer.Stop(); restTimer.Stop(); wheelTimer.Stop();saveTimer.Stop(); resizeTimer.Stop(); ++renderVersion; Save(); };
         }
         void Keys(object sender, KeyEventArgs e) {
             wheelTimer.Stop();
             bool control = Keyboard.Modifiers == ModifierKeys.Control;
             var input=Keyboard.FocusedElement as TextBox;
-            if (control && e.Key==Key.F) OpenSearch();
+            bool controlShift = Keyboard.Modifiers == (ModifierKeys.Control|ModifierKeys.Shift);
+            if ((control || controlShift) && e.Key==Key.Tab) NextTab(controlShift?-1:1);
+            else if (control && (e.Key==Key.W || e.Key==Key.F4)) CloseTab(TabIndex);
+            else if (control && e.Key==Key.F) OpenSearch();
             else if (e.Key==Key.F3 && (Keyboard.Modifiers & ~ModifierKeys.Shift)==ModifierKeys.None) {
                 if(SearchOpen) FindNext(Keyboard.Modifiers==ModifierKeys.Shift?-1:1); else OpenSearch();
             }
-            // Esc closes the search bar before it leaves full screen or closes settings.
+            // Esc closes the rest reminder, then the search bar, before it leaves full screen or closes settings.
+            else if (e.Key==Key.Escape && restOpen) CloseRest(true);
             else if (e.Key==Key.Escape && SearchOpen) CloseSearch();
             else if (control && e.Key==Key.O) PickFile();
+            // Editable boxes (search, page number, colors) keep Ctrl+V for pasting text.
+            else if (control && e.Key==Key.V && !(input!=null && !input.IsReadOnly)) { OpenPasted(); }
             else if(control && e.Key==Key.D) ToggleMark();
             else if(control && (e.Key==Key.Add || e.Key==Key.OemPlus)) ChangeZoom(10);
             else if(control && (e.Key==Key.Subtract || e.Key==Key.OemMinus)) ChangeZoom(-10);
@@ -296,32 +403,149 @@ namespace LeafReader {
             UI<RowDefinition>("StatusRow").Height=new GridLength(fullScreen?0:31);
             UI<Border>("TopBar").Visibility=chrome; UI<Border>("StatusBar").Visibility=chrome;
             UI<TextBlock>("FullScreenIcon").Text=fullScreen?"\uE73F":"\uE740";
-            UI<Button>("FullScreenBar").ToolTip=fullScreen?"退出全屏 (Esc / F11)":"全屏阅读 (F11)";
-            AutomationProperties.SetName(UI<Button>("FullScreenBar"),fullScreen?"退出全屏":"全屏阅读");
+            FullScreenText();
             Panels(); QueueRender();
+        }
+        void FullScreenText() {
+            UI<Button>("FullScreenBar").ToolTip=fullScreen?L("退出全屏 (Esc / F11)","Leave full screen (Esc / F11)"):L("全屏阅读 (F11)","Full screen (F11)");
+            AutomationProperties.SetName(UI<Button>("FullScreenBar"),fullScreen?L("退出全屏","Leave full screen"):L("全屏阅读","Full screen"));
         }
         void SaveSoon() { saveTimer.Stop(); saveTimer.Start(); }
         void Save() {
-            try { pref.Save(); } catch (Exception ex) { UI<TextBlock>("Status").Text="阅读记录保存失败 · "+ex.Message; }
+            try { pref.Save(); } catch (Exception ex) { UI<TextBlock>("Status").Text=L("阅读记录保存失败 · ","Could not save reading progress · ")+ex.Message; }
         }
         int Step { get { return pref.Layout==2?2:1; } }
+        // The open dialog starts in the folder of the document being read, or the last one opened.
+        public string DialogFolder { get {
+            var paths=new[]{book==null?null:book.Key}.Concat(pref.Recent.Select(h=>h.Path));
+            foreach(string p in paths) {
+                if(p==null || p.StartsWith("@")) continue;
+                try { string folder=Path.GetDirectoryName(p); if(Directory.Exists(folder)) return folder; } catch(Exception) {}
+            }
+            return null;
+        } }
         void PickFile() {
-            var d=new OpenFileDialog { Filter="阅读文档 (*.pdf;*.epub;*.txt)|*.pdf;*.epub;*.txt|PDF (*.pdf)|*.pdf|EPUB (*.epub)|*.epub|文本 (*.txt)|*.txt",Title="打开文档" };
-            if(d.ShowDialog(Window)==true) OpenFromUi(d.FileName);
+            var d=new OpenFileDialog { Filter=L("阅读文档","Documents")+" (*.pdf;*.epub;*.txt)|*.pdf;*.epub;*.txt|PDF (*.pdf)|*.pdf|EPUB (*.epub)|*.epub|"+L("文本","Text")+" (*.txt)|*.txt",Title=L("打开文档","Open documents") };
+            d.Multiselect=true; d.InitialDirectory=DialogFolder;
+            if(d.ShowDialog(Window)==true) OpenFromUi(d.FileNames);
         }
-        async void OpenFromUi(string path) { await Load(path); }
+        // Ctrl+V outside a text box: opens files copied in Explorer, or file paths copied as text
+        // (one per line, with or without quotes, as Explorer's "Copy as path" gives them).
+        public async Task<bool> PasteOpen() {
+            var paths=new List<string>();
+            try {
+                if(Clipboard.ContainsFileDropList()) paths.AddRange(Clipboard.GetFileDropList().Cast<string>());
+                else if(Clipboard.ContainsText())
+                    paths.AddRange(Clipboard.GetText().Split('\r','\n').Select(s=>s.Trim().Trim('"').Trim()).Where(s=>s.Length>0 && s.Length<260));
+            } catch(Exception) { return false; }
+            paths=paths.Where(p=>{ try { return File.Exists(p); } catch(Exception) { return false; } }).ToList();
+            if(paths.Count==0) return false;
+            await Open(paths); return true;
+        }
+        async void OpenFromUi(params string[] paths) { await Open(paths); }
+        async void OpenPasted() { await PasteOpen(); }
+        // Opens each file in its own tab, in order. The last one that opens is shown.
+        public async Task Open(IEnumerable<string> paths) {
+            foreach(string path in paths.ToList()) await Load(path);
+        }
+        // Opens a document in a new tab, or switches to its tab when it is already open.
         public async Task<bool> Load(string path) {
+            string key;
+            try { key=Path.GetFullPath(path); } catch(Exception) { key=path; }
+            var open=tabs.FirstOrDefault(t=>String.Equals(t.Book.Key,key,StringComparison.OrdinalIgnoreCase));
+            if(open!=null) { ++openVersion; Activate(open); return true; }
             int request=++openVersion;
-            UI<TextBlock>("Status").Text="正在打开 "+Path.GetFileName(path)+"…";
+            UI<TextBlock>("Status").Text=L("正在打开 ","Opening ")+Path.GetFileName(path)+"…";
             try {
                 var next=await Book.Open(path);
-                if(request!=openVersion) return false;
-                SetBook(next); return true;
+                // A file dropped while this one was loading is shown instead; this one still gets its tab.
+                OpenTab(next,request==openVersion);
+                if(request!=openVersion) UpdateStatus();
+                return true;
             } catch(Exception ex) {
-                if(request!=openVersion) return false;
                 UpdateStatus();
-                string reason=ex is FileNotFoundException?"文件已移动或删除，请重新选择。":ex.Message;
-                MessageBox.Show(Window,reason,"无法打开文档",MessageBoxButton.OK,MessageBoxImage.Information); return false;
+                string reason=ex is FileNotFoundException?L("文件已移动或删除，请重新选择。","The file has been moved or deleted. Please choose it again."):ex.Message;
+                MessageBox.Show(Window,Path.GetFileName(path)+"\n\n"+reason,L("无法打开文档","Cannot open the document"),MessageBoxButton.OK,MessageBoxImage.Information); return false;
+            }
+        }
+        // Reopens saved tabs in order without drawing each one, then shows the one read most recently.
+        // Files that fail to open are skipped quietly.
+        public async Task Restore(IList<string> paths) {
+            int request=++openVersion;
+            foreach(string path in paths) {
+                try { var next=await Book.Open(path); OpenTab(next,false); } catch(Exception) {}
+                if(request!=openVersion) return;
+            }
+            var recent=pref.Recent.Select(h=>h.Path).ToList();
+            var show=tabs.Where(t=>!t.Book.IsSample).OrderBy(t=>{int i=recent.FindIndex(p=>String.Equals(p,t.Book.Key,StringComparison.OrdinalIgnoreCase));return i<0?int.MaxValue:i;}).FirstOrDefault();
+            if(show!=null) Activate(show);
+        }
+        void OpenTab(Book next,bool show) {
+            // The same file may have finished loading twice; keep one tab.
+            var open=tabs.FirstOrDefault(t=>String.Equals(t.Book.Key,next.Key,StringComparison.OrdinalIgnoreCase));
+            if(open==null) {
+                // The sample book is a welcome page: the first real document takes its place.
+                if(!next.IsSample && tabs.Count==1 && tabs[0].Book.IsSample) RemoveTab(tabs[0]);
+                open=new DocTab {Book=next};
+                open.Header=TabHeader(open);
+                tabs.Add(open); UI<StackPanel>("Tabs").Children.Add(open.Header);
+                SaveTabs();
+            }
+            if(show || tab==null) Activate(open); else StyleTabs();
+        }
+        void Activate(DocTab next) {
+            if(tab!=null && tabs.Contains(tab)) { tab.Page=page; tab.Offset=pageOffset; }
+            tab=next;
+            SetBook(next.Book);
+            StyleTabs();
+            next.Header.BringIntoView();
+        }
+        public void ActivateTab(int index) { if(index>=0 && index<tabs.Count) { ++openVersion; Activate(tabs[index]); } }
+        public void NextTab(int direction) {
+            if(tabs.Count>1) ActivateTab((TabIndex+direction+tabs.Count)%tabs.Count);
+        }
+        // Closes a tab and shows its right-hand neighbour (or the left one at the end). Closing the last tab shows the sample book.
+        public void CloseTab(int index) {
+            if(index<0 || index>=tabs.Count) return;
+            var closing=tabs[index];
+            if(tabs.Count==1) { if(closing.Book.IsSample) return; RemoveTab(closing); tab=null; OpenTab(Book.Sample(),true); return; }
+            RemoveTab(closing);
+            if(closing==tab) { tab=null; Activate(tabs[Math.Min(index,tabs.Count-1)]); } else StyleTabs();
+        }
+        void RemoveTab(DocTab t) {
+            tabs.Remove(t); UI<StackPanel>("Tabs").Children.Remove(t.Header); SaveTabs();
+        }
+        void SaveTabs() {
+            pref.Tabs=tabs.Where(t=>!t.Book.IsSample).Select(t=>t.Book.Key).ToList(); SaveSoon();
+        }
+        Border TabHeader(DocTab t) {
+            var title=new TextBlock {Text=t.Book.Title,MaxWidth=180,TextTrimming=TextTrimming.CharacterEllipsis,VerticalAlignment=VerticalAlignment.Center};
+            var close=new Button {Padding=new Thickness(3),Margin=new Thickness(6,0,-4,0),ToolTip=L("关闭 (Ctrl+W)","Close (Ctrl+W)"),Focusable=false,
+                Content=new TextBlock {Text="\uE711",FontFamily=new FontFamily("Segoe MDL2 Assets"),FontSize=9}};
+            AutomationProperties.SetName(close,L("关闭 ","Close ")+t.Book.Title);
+            close.Click+=delegate { CloseTab(tabs.IndexOf(t)); };
+            var row=new DockPanel(); DockPanel.SetDock(close,Dock.Right);
+            row.Children.Add(close); row.Children.Add(title);
+            var header=new Border {Child=row,Padding=new Thickness(11,5,9,5),Margin=new Thickness(0,0,4,0),CornerRadius=new CornerRadius(5),
+                BorderThickness=new Thickness(1),Cursor=Cursors.Hand,ToolTip=t.Book.IsSample?t.Book.Title:t.Book.Key};
+            AutomationProperties.SetName(header,t.Book.Title);
+            header.MouseLeftButtonUp+=(s,e)=>{ if(t!=tab && tabs.Contains(t)) ActivateTab(tabs.IndexOf(t)); };
+            // Middle click closes, as in browsers and IDEs.
+            header.MouseDown+=(s,e)=>{ if(e.ChangedButton==MouseButton.Middle) { CloseTab(tabs.IndexOf(t)); e.Handled=true; } };
+            header.MouseEnter+=delegate { StyleTabs(); }; header.MouseLeave+=delegate { StyleTabs(); };
+            return header;
+        }
+        // Colours follow the theme through resource references.
+        void StyleTabs() {
+            foreach(var t in tabs) {
+                bool active=t==tab;
+                var h=t.Header; var row=(DockPanel)h.Child;
+                h.SetResourceReference(Border.BackgroundProperty,active?"Tint":h.IsMouseOver?"Well":"Surface");
+                h.SetResourceReference(Border.BorderBrushProperty,active?"Accent":"Surface");
+                row.Children.OfType<TextBlock>().First().SetResourceReference(TextBlock.ForegroundProperty,active?"Accent":"Ink");
+                var close=row.Children.OfType<Button>().First();
+                close.Opacity=active||h.IsMouseOver?1:.45; close.ToolTip=L("关闭 (Ctrl+W)","Close (Ctrl+W)");
+                AutomationProperties.SetName(close,L("关闭 ","Close ")+t.Book.Title);
             }
         }
         void SetBook(Book nextBook) {
@@ -329,19 +553,119 @@ namespace LeafReader {
             record=pref.Recent.FirstOrDefault(h=>String.Equals(h.Path,book.Key,StringComparison.OrdinalIgnoreCase));
             if(record!=null) pref.Recent.Remove(record); else record=new History { Path=book.Key };
             record.Title=book.Title; pref.Recent.Insert(0,record);
-            page=pref.Remember?Clamp(record.Page,0,book.Count-1):0; pageOffset=pref.Remember?record.Offset:0; marks=false;
+            if(tab!=null && tab.Book==book && tab.Page>=0) { page=Clamp(tab.Page,0,book.Count-1); pageOffset=tab.Offset; }
+            else { page=pref.Remember?Clamp(record.Page,0,book.Count-1):0; pageOffset=pref.Remember?record.Offset:0; }
+            marks=false;
             record.Marks.RemoveAll(n=>n<0 || n>=book.Count);
-            Window.Title=book.Title+" · 叶读";
-            UI<TextBlock>("DocTitle").Text=book.Title;
+            Window.Title=book.Title+" · WRead";
             UI<TextBlock>("SideTitle").Text=book.Title;
-            UI<TextBlock>("BookMeta").Text=book.Type+"  ·  "+book.Count+" 页";
+            UI<TextBlock>("BookMeta").Text=TypeLabel+"  ·  "+book.Count+L(" 页"," pages");
             var cover=UI<Border>("Cover");
             cover.Child=book.IsSample?(UIElement)new Botany(true):new TextBlock { Text=book.Type, Foreground=Brushes.White,FontFamily=new FontFamily("Georgia"),FontSize=12,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center };
             if(pref.Layout!=0)UI<ScrollViewer>("Viewport").ScrollToTop();
             hits=new List<SearchHit>(); hitIndex=-1; searchedBook=null;
+            Selection.Clear();
+            UpdateTimer();
             Panels(); BuildNav(); UpdateView();
             // Count matches in the new book, but stay at the restored reading position until Enter.
             if(SearchOpen) RunSearch(false);
+        }
+        // The sample book is not counted: only the user's own documents are.
+        public bool ShouldCountTime { get { return book!=null && !book.IsSample && !restOpen && Window.IsActive && Window.WindowState!=WindowState.Minimized; } }
+        public void ShowRest() {
+            if(restOpen) return;
+            restOpen=true; UpdateTimer();
+            int minutes=Math.Max(1,(int)Math.Round(Timer.SinceBreak.TotalMinutes));
+            UI<TextBlock>("RestMessage").Text=L("你已经连续阅读了 "+minutes+" 分钟。","You have been reading for "+minutes+" minutes.");
+            UI<Button>("RestStart").Content=L("开始休息 "+RestSeconds+" 秒","Rest for "+RestSeconds+" s");
+            SetRestStage("intro");
+            var overlay=UI<Grid>("RestOverlay");
+            overlay.Visibility=Visibility.Visible;
+            // Fade in, grow the card slightly, and blur the page behind it.
+            var ease=new CubicEase {EasingMode=EasingMode.EaseOut};
+            overlay.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(220)));
+            var scale=UI<ScaleTransform>("RestScale");
+            foreach(var p in new[]{ScaleTransform.ScaleXProperty,ScaleTransform.ScaleYProperty})
+                scale.BeginAnimation(p,new DoubleAnimation(.94,1,TimeSpan.FromMilliseconds(320)) {EasingFunction=ease});
+            var blur=new BlurEffect {Radius=0,KernelType=KernelType.Gaussian};
+            UI<ScrollViewer>("Viewport").Effect=blur;
+            blur.BeginAnimation(BlurEffect.RadiusProperty,new DoubleAnimation(0,7,TimeSpan.FromMilliseconds(320)) {EasingFunction=ease});
+            UI<Button>("RestStart").Focus();
+        }
+        void SetRestStage(string stage) {
+            RestStage=stage;
+            UI<StackPanel>("RestIntro").Visibility=stage=="intro"?Visibility.Visible:Visibility.Collapsed;
+            UI<StackPanel>("RestCountdown").Visibility=stage=="intro"?Visibility.Collapsed:Visibility.Visible;
+            bool done=stage=="done";
+            UI<TextBlock>("RestTitle").Text=done?L("休息好了","All rested"):L("看向远处","Look into the distance");
+            UI<TextBlock>("RestHint").Text=done?L("眼睛放松了，继续阅读吧。","Your eyes have had a break. Back to reading."):L("放松肩膀，慢慢眨眨眼。","Relax your shoulders and blink slowly.");
+            UI<Button>("RestDone").Content=done?L("继续阅读","Keep reading"):L("跳过","Skip");
+            if(done) {
+                UI<Button>("RestDone").SetResourceReference(Control.BackgroundProperty,"Accent");
+                UI<Button>("RestDone").SetResourceReference(Control.ForegroundProperty,"Surface");
+            } else {
+                UI<Button>("RestDone").Background=Brushes.Transparent;
+                UI<Button>("RestDone").SetResourceReference(Control.ForegroundProperty,"Ink");
+            }
+            UI<TextBlock>("RestUnit").Visibility=done?Visibility.Collapsed:Visibility.Visible;
+            UI<System.Windows.Shapes.Path>("RestCheck").Visibility=done?Visibility.Visible:Visibility.Collapsed;
+        }
+        public void StartRest() {
+            SetRestStage("countdown");
+            restWatch.Restart(); restTimer.Start(); TickRest();
+            UI<Button>("RestDone").Focus();
+        }
+        void TickRest() {
+            double left=RestSeconds-restWatch.Elapsed.TotalSeconds;
+            if(left<=0) {
+                restTimer.Stop(); Timer.SinceBreak=TimeSpan.Zero;
+                SetRestStage("done");
+                UI<TextBlock>("RestCount").Text=""; DrawRestArc(1);
+                UI<Button>("RestDone").Focus();
+                return;
+            }
+            UI<TextBlock>("RestCount").Text=((int)Math.Ceiling(left)).ToString();
+            DrawRestArc(left/RestSeconds);
+        }
+        // The ring empties clockwise from the top as the rest runs down.
+        void DrawRestArc(double fraction) {
+            // Matches the track: a 5 px stroke drawn inside a 126 px circle centred in the 132 px box.
+            const double c=66,r=60.5;
+            var path=UI<System.Windows.Shapes.Path>("RestArc");
+            if(fraction>=.9999) { path.Data=new EllipseGeometry(new Point(c,c),r,r); return; }
+            double angle=2*Math.PI*fraction;
+            var start=new Point(c,c-r);
+            var end=new Point(c+r*Math.Sin(angle),c-r*Math.Cos(angle));
+            var figure=new PathFigure {StartPoint=start};
+            figure.Segments.Add(new ArcSegment(end,new Size(r,r),0,fraction>.5,SweepDirection.Clockwise,true));
+            var g=new PathGeometry(); g.Figures.Add(figure); path.Data=g;
+        }
+        public void SnoozeRest() {
+            Timer.SinceBreak=RestEvery-RestSnooze;
+            CloseRest(false);
+        }
+        // Closing the reminder counts as having rested, so it does not return for another half hour.
+        public void CloseRest(bool rested) {
+            if(!restOpen) return;
+            restTimer.Stop();
+            if(rested) Timer.SinceBreak=TimeSpan.Zero;
+            restOpen=false; UpdateTimer();
+            var overlay=UI<Grid>("RestOverlay");
+            var fade=new DoubleAnimation(0,TimeSpan.FromMilliseconds(160));
+            fade.Completed+=delegate {
+                if(restOpen) return;
+                overlay.Visibility=Visibility.Collapsed;
+                UI<ScrollViewer>("Viewport").Effect=null;
+            };
+            overlay.BeginAnimation(UIElement.OpacityProperty,fade);
+            var blur=UI<ScrollViewer>("Viewport").Effect as BlurEffect;
+            if(blur!=null) blur.BeginAnimation(BlurEffect.RadiusProperty,new DoubleAnimation(0,TimeSpan.FromMilliseconds(160)));
+        }
+        void UpdateTimer() { Timer.Update(ShouldCountTime); ShowReadingTime(); }
+        void ShowReadingTime() {
+            var shown=pref.CountTime?Visibility.Visible:Visibility.Collapsed;
+            UI<TextBlock>("ReadingTime").Visibility=shown; UI<Border>("ReadingTimeRule").Visibility=shown;
+            if(pref.CountTime) UI<TextBlock>("ReadingTime").Text=L("今日阅读  ","Today  ")+ReadingTimer.Format(Timer.Today);
         }
         public bool SearchOpen { get { return UI<Border>("SearchBar").Visibility==Visibility.Visible; } }
         public void OpenSearch() {
@@ -369,7 +693,7 @@ namespace LeafReader {
             hits=new List<SearchHit>(); hitIndex=-1; searchedQuery=query; searchedBook=current;
             MarkPages();
             if(query.Length>0 && current.Pdf==null) {
-                UI<TextBlock>("SearchCount").Text="搜索中…";
+                UI<TextBlock>("SearchCount").Text=L("搜索中…","Searching…");
                 var found=await Task.Run(()=>current.Find(query,MaxHits));
                 if(version!=searchVersion) return;
                 hits=found;
@@ -392,8 +716,8 @@ namespace LeafReader {
         }
         void SearchStatus() {
             string query=UI<TextBox>("SearchBox").Text;
-            UI<TextBlock>("SearchCount").Text=query.Length==0?"":book.Pdf!=null?"PDF 不支持":hits.Count==0?"无结果"
-                :(hitIndex<0?"":(hitIndex+1)+" / ")+hits.Count+(hits.Count>=MaxHits?"+":"")+(hitIndex<0?" 个结果":"");
+            UI<TextBlock>("SearchCount").Text=query.Length==0?"":book.Pdf!=null?L("PDF 不支持","Not for PDF"):hits.Count==0?L("无结果","No results")
+                :(hitIndex<0?"":(hitIndex+1)+" / ")+hits.Count+(hits.Count>=MaxHits?"+":"")+(hitIndex<0?L(" 个结果"," results"):"");
             UI<Button>("SearchPrev").IsEnabled=UI<Button>("SearchNext").IsEnabled=hits.Count>0;
         }
         IEnumerable<FrameworkElement> LivePages() {
@@ -458,7 +782,7 @@ namespace LeafReader {
                 string path=h.Path; AddMenu(m,h.Title,()=>OpenFromUi(path),path);
             }
             if(m.Items.Count>0) m.Items.Add(new Separator());
-            AddMenu(m,"草木观察手记（示例读本）",()=>{++openVersion; SetBook(Book.Sample());},null);
+            AddMenu(m,L("草木观察手记（示例读本）","Field notes on plants (sample book)"),()=>{++openVersion; OpenTab(Book.Sample(),true);},null);
             ShowMenu(m,"Recent");
         }
         void AddMenu(ContextMenu m,string label,Action action,string tip) {
@@ -467,8 +791,8 @@ namespace LeafReader {
         void ShowMenu(ContextMenu m,string target) { m.PlacementTarget=UI<Button>(target); m.Placement=PlacementMode.Bottom; m.IsOpen=true; }
         void ZoomOptions(string target) {
             var m=new ContextMenu();
-            AddMenu(m,"自动 (Ctrl+0)",()=>SetZoom(0),null);
-            AddMenu(m,"适合页宽",()=>SetZoom(-1),null); AddMenu(m,"适合整页",()=>SetZoom(-2),null);
+            AddMenu(m,L("自动 (Ctrl+0)","Automatic (Ctrl+0)"),()=>SetZoom(0),null);
+            AddMenu(m,L("适合页宽","Fit width"),()=>SetZoom(-1),null); AddMenu(m,L("适合整页","Fit page"),()=>SetZoom(-2),null);
             m.Items.Add(new Separator());
             foreach(int z in new[]{50,75,100,125,150,200,300,400}) { int value=z; AddMenu(m,z+"%",()=>SetZoom(value),null); }
             ShowMenu(m,target);
@@ -501,7 +825,7 @@ namespace LeafReader {
         void UpdateZoom() {
             int z=Clamp(ZoomPercent,MinZoom,MaxZoom);
             UI<Button>("ZoomPercent").Content=ZoomPercent+"%";
-            UI<Button>("ZoomMenu").Content=pref.Zoom==0?"自动":pref.Zoom==-1?"适合页宽":pref.Zoom==-2?"适合整页":pref.Zoom+"%";
+            UI<Button>("ZoomMenu").Content=pref.Zoom==0?L("自动","Auto"):pref.Zoom==-1?L("适合页宽","Fit width"):pref.Zoom==-2?L("适合整页","Fit page"):pref.Zoom+"%";
             UI<Button>("ZoomIn").IsEnabled=ZoomPercent<MaxZoom; UI<Button>("ZoomOut").IsEnabled=ZoomPercent>MinZoom;
             var slider=UI<Slider>("ZoomSlider");
             if(slider.IsMouseCaptureWithin)return;
@@ -530,11 +854,11 @@ namespace LeafReader {
             updating=true;
             var items=new List<NavItem>();
             if(marks) {
-                foreach(int n in record.Marks.OrderBy(x=>x)) items.Add(new NavItem {Page=n, Number=(n+1).ToString(),Label=book.Pdf!=null?"第 "+(n+1)+" 页":book.Pages[n].Heading});
+                foreach(int n in record.Marks.OrderBy(x=>x)) items.Add(new NavItem {Page=n, Number=(n+1).ToString(),Label=book.Pdf!=null?PageName(n):book.Pages[n].Heading});
             } else {
                 for(int n=0;n<book.Count;n++) {
                     if(book.Pdf==null && !book.Pages[n].StartsChapter) continue;
-                    items.Add(new NavItem {Page=n, Number=(items.Count+1).ToString("00"), Label=book.Pdf!=null?"第 "+(n+1)+" 页":book.Pages[n].Heading});
+                    items.Add(new NavItem {Page=n, Number=(items.Count+1).ToString("00"), Label=book.Pdf!=null?PageName(n):book.Pages[n].Heading});
                 }
             }
             UI<ListBox>("Navigation").ItemsSource=items;
@@ -566,13 +890,13 @@ namespace LeafReader {
             UI<Button>("Mark").Background=record.Marks.Contains(page)?Brush("Tint"):Brushes.Transparent;
             UI<TextBlock>("MarkIcon").Text=record.Marks.Contains(page)?"\uE735":"\uE734";
             UpdateMeter();
-            UI<TextBlock>("Status").Text=book.Type+"   /   "+(book.Pdf!=null?"第 "+(page+1)+" 页":book.Pages[page].Heading);
+            UI<TextBlock>("Status").Text=TypeLabel+"   /   "+(book.Pdf!=null?PageName(page):book.Pages[page].Heading);
         }
         void UpdateMeter() {
             var v=UI<ScrollViewer>("Viewport");
             double progress=pref.Layout==0?(page+pageOffset)/book.Count:Math.Min(book.Count,page+Step)/(double)book.Count;
             if(pref.Layout==0 && v.ScrollableHeight>0 && v.VerticalOffset>=v.ScrollableHeight-1)progress=1;
-            UI<TextBlock>("MeterText").Text="阅读进度  "+progress.ToString("P0",CultureInfo.InvariantCulture);
+            UI<TextBlock>("MeterText").Text=L("阅读进度  ","Progress  ")+progress.ToString("P0",CultureInfo.InvariantCulture);
             UI<Border>("Meter").Width=74*progress;
         }
         Button Option(string label,bool active,Action action) {
@@ -587,21 +911,21 @@ namespace LeafReader {
             var panel=UI<UniformGrid>("Themes"); panel.Children.Clear();
             for(int i=0;i<3;i++) {
                 int t=i;
-                var b=Option(themeNames[i],pref.Theme==i,()=>{pref.Theme=t; ApplyPalette(); Panels(); BuildNav(); UpdateView();});
+                var b=Option(ThemeNames[i],pref.Theme==i,()=>{pref.Theme=t; ApplyPalette(); Panels(); BuildNav(); UpdateView();});
                 var stack=new StackPanel();
-                var preview=new Border { Background=ColorBrush(Hex(pref.PaperColors[i])??palettes[i][8]),BorderBrush=ColorBrush("#92998A"),BorderThickness=new Thickness(.7),Width=35,Height=25,CornerRadius=new CornerRadius(3),Margin=new Thickness(0,1,0,5) };
+                var preview=new Border { Background=ColorBrush(Hex(pref.PaperColors[i])??palettes[i][8]),BorderBrush=ColorBrush("#A39593"),BorderThickness=new Thickness(.7),Width=35,Height=25,CornerRadius=new CornerRadius(3),Margin=new Thickness(0,1,0,5) };
                 preview.Child=new TextBlock { Text="Aa", FontFamily=new FontFamily("Georgia"),FontSize=15,Foreground=ColorBrush(Hex(pref.TextColors[i])??palettes[i][1]),HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center };
-                stack.Children.Add(preview);stack.Children.Add(new TextBlock {Text=themeNames[i],HorizontalAlignment=HorizontalAlignment.Center});
-                b.Content=stack; AutomationProperties.SetName(b,themeNames[i]);panel.Children.Add(b);
+                stack.Children.Add(preview);stack.Children.Add(new TextBlock {Text=ThemeNames[i],HorizontalAlignment=HorizontalAlignment.Center});
+                b.Content=stack; AutomationProperties.SetName(b,ThemeNames[i]);panel.Children.Add(b);
             }
-            SetOptions("Layouts",new[]{"连续","单页","双页"},pref.Layout,n=>{
+            SetOptions("Layouts",new[]{L("连续","Scroll"),L("单页","Single"),L("双页","Spread")},pref.Layout,n=>{
                 pref.Layout=n; strip=null; pageOffset=0;
                 if(n!=0) UI<ScrollViewer>("Viewport").ScrollToTop();
                 UpdateView();
             });
-            SetOptions("Fonts",new[]{"宋体","黑体"},pref.Serif?0:1,n=>{pref.Serif=n==0;UpdateView();});
+            SetOptions("Fonts",new[]{L("宋体","Serif"),L("黑体","Sans"),L("楷体","Kai")},pref.Kai?2:pref.Serif?0:1,n=>{pref.Kai=n==2;if(n<2)pref.Serif=n==0;UpdateView();});
             double[] heights={1.5,1.85,2.2};
-            SetOptions("Spacing",new[]{"紧凑","标准","宽松"},Array.IndexOf(heights,pref.LineHeight),n=>{pref.LineHeight=heights[n];UpdateView();});
+            SetOptions("Spacing",new[]{L("紧凑","Tight"),L("标准","Normal"),L("宽松","Loose")},Array.IndexOf(heights,pref.LineHeight),n=>{pref.LineHeight=heights[n];UpdateView();});
             UI<TextBlock>("SizeValue").Text=pref.FontSize.ToString();
             UI<Button>("FontDown").IsEnabled=pref.FontSize>13;UI<Button>("FontUp").IsEnabled=pref.FontSize<30;
             UI<StackPanel>("TextSettings").Visibility=book.Pdf==null?Visibility.Visible:Visibility.Collapsed;
@@ -614,7 +938,9 @@ namespace LeafReader {
         // Source Han Serif SC is left out: WPF picks its heavy face, so text turns bold.
         public const string SerifFonts="Georgia, Noto Serif SC, SimSun";
         public const string SansFonts="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI";
-        string BodyFont { get { return pref.Serif?SerifFonts:SansFonts; } }
+        // KaiTi ships with Chinese Windows; STKaiti comes with Office. Georgia sets the Latin letters, as for the serif option.
+        public const string KaiFonts="Georgia, KaiTi, STKaiti, SimSun";
+        string BodyFont { get { return pref.Kai?KaiFonts:pref.Serif?SerifFonts:SansFonts; } }
         TextBlock Text(string value,double size,string color,string font="Microsoft YaHei UI") {
             return new TextBlock {Text=value,FontFamily=new FontFamily(font),FontSize=size,Foreground=Brush(color),TextWrapping=TextWrapping.Wrap};
         }
@@ -622,10 +948,10 @@ namespace LeafReader {
         TextBox Selectable(string value,double size,string color,string font) {
             var box=new TextBox {Style=(Style)Window.Resources["PageText"],Text=value,FontFamily=new FontFamily(font),FontSize=size,Foreground=Brush(color)};
             var menu=new ContextMenu();
-            var copy=new MenuItem {Header="复制",InputGestureText="Ctrl+C"}; copy.Click+=delegate {box.Copy();};
-            var all=new MenuItem {Header="全选本页",InputGestureText="Ctrl+A"}; all.Click+=delegate {box.Focus();box.SelectAll();};
+            var copy=new MenuItem {Header=L("复制","Copy"),InputGestureText="Ctrl+C"}; copy.Click+=delegate { if(Selection.Active) CopySelection(); else box.Copy(); };
+            var all=new MenuItem {Header=L("全选本页","Select this page"),InputGestureText="Ctrl+A"}; all.Click+=delegate {Selection.Clear();box.Focus();box.SelectAll();};
             menu.Items.Add(copy); menu.Items.Add(all);
-            menu.Opened+=delegate {copy.IsEnabled=box.SelectionLength>0;};
+            menu.Opened+=delegate {copy.IsEnabled=Selection.Active || box.SelectionLength>0;};
             box.ContextMenu=menu;
             // Focusing the box must not make the reading area jump to show the whole page.
             box.RequestBringIntoView+=(s,e)=>{e.Handled=true;};
@@ -658,10 +984,14 @@ namespace LeafReader {
             TextBlock.SetLineHeight(body,pref.FontSize*pref.LineHeight);TextBlock.SetLineStackingStrategy(body,LineStackingStrategy.BlockLineHeight);
             content.Children.Add(body);
             // Pages are rebuilt on scroll, zoom and layout changes. Marks need the box on screen, so add them once it is.
-            if(searchedQuery!=null) foreach(var box in new[]{title,body}) {
+            // A selection across pages is repainted the same way.
+            if(searchedQuery!=null || Selection.Active) foreach(var box in new[]{title,body}) {
                 if(box==null) continue;
                 var target=box;
-                Window.Dispatcher.BeginInvoke(new Action(()=>{ if(searchedQuery!=null) Mark(target,n); }),DispatcherPriority.Loaded);
+                Window.Dispatcher.BeginInvoke(new Action(()=>{
+                    if(searchedQuery!=null) Mark(target,n);
+                    if(Selection.Active) Selection.Mark(target);
+                }),DispatcherPriority.Loaded);
             }
             var paper=new Border { Width=640,MinHeight=560,Padding=new Thickness(42,29,42,37),Child=content,VerticalAlignment=VerticalAlignment.Top,
                 Background=Brush("Paper"),BorderBrush=Brush("Line"),BorderThickness=new Thickness(1) };
@@ -733,7 +1063,7 @@ namespace LeafReader {
                 var tinted=await Task.Run(()=>TintPdf(bitmap,theme,ink,paper));
                 if(version==renderVersion && holder.Parent!=null)holder.Child=new Image {Source=tinted,Stretch=Stretch.Fill};
             } catch(Exception ex) {
-                if(version==renderVersion)holder.Child=Text("此页无法显示。"+ex.Message,14,"Ink");
+                if(version==renderVersion)holder.Child=Text(L("此页无法显示。","This page cannot be shown. ")+ex.Message,14,"Ink");
             } finally {renderSlots.Release();}
         }
         double Scale(double w,double h,double col,double height) {
@@ -764,13 +1094,26 @@ namespace LeafReader {
         }
     }
     public static class Program {
+        // Reopens the tabs from last time (when reading positions are remembered), then opens any files
+        // passed on the command line, such as one double-clicked in Explorer.
         public static Reader Startup(string[] args,Preferences preferences) {
-            var last=preferences.Recent.FirstOrDefault();
-            string initial=args.Length>0?Path.GetFullPath(args[0]):(preferences.Remember && last!=null && File.Exists(last.Path)?last.Path:null);
+            var restore=new List<string>();
+            if(preferences.Remember) {
+                restore.AddRange(preferences.Tabs??new List<string>());
+                // Settings saved before tabs existed only know the last document.
+                var last=preferences.Recent.FirstOrDefault();
+                if(restore.Count==0 && last!=null && last.Path!="@field-notes") restore.Add(last.Path);
+                restore.RemoveAll(p=>!File.Exists(p));
+            }
+            var files=args.Select(Path.GetFullPath).ToList();
             var reader=new Reader(preferences);
-            if(initial!=null) {
+            if(restore.Count>0 || files.Count>0) {
                 RoutedEventHandler open=null;
-                open=async delegate {reader.Window.Loaded-=open;await reader.Load(initial);};
+                open=async delegate {
+                    reader.Window.Loaded-=open;
+                    await reader.Restore(restore);
+                    await reader.Open(files);
+                };
                 reader.Window.Loaded+=open;
             }
             return reader;

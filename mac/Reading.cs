@@ -1,0 +1,535 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Threading.Tasks;
+using Avalonia;
+using Avalonia.Animation;
+using Avalonia.Animation.Easings;
+using Avalonia.Controls;
+using Avalonia.Controls.Documents;
+using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Shapes;
+using Avalonia.Controls.Templates;
+using Avalonia.Input;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
+
+namespace WRead {
+    // The reading area: pages in the chosen layout, zoom, search and the eye-rest reminder.
+    public partial class MainWindow {
+        ScrollViewer viewer;
+        Panel pageHost;
+        ItemsControl pageList;
+        Border toolbar;
+        readonly DispatcherTimer renderTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        // Text blocks of the pages on screen, by page, for search marks.
+        readonly Dictionary<int, SelectableTextBlock> bodies = new Dictionary<int, SelectableTextBlock>(), headings = new Dictionary<int, SelectableTextBlock>();
+        int suppressScroll;
+        double lastScale = 1;
+        int Step { get { return pref.Layout == 2 ? 2 : 1; } }
+        public const int MinZoom = 25, MaxZoom = 400;
+
+        Control BuildReading() {
+            var grid = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
+            relabel.Add(() => grid.Background = B(pal.Desk));
+            viewer = new ScrollViewer { HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            viewer.ScrollChanged += delegate { if (suppressScroll == 0) TrackScroll(); };
+            viewer.AddHandler(PointerWheelChangedEvent, (s, e) => {
+                if (e.KeyModifiers == KeyModifiers.Control || e.KeyModifiers == KeyModifiers.Meta) { ChangeZoom(e.Delta.Y > 0 ? 10 : -10); e.Handled = true; }
+            }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+            grid.Children.Add(viewer);
+            grid.Children.Add(BuildSearchBar());
+
+            toolbar = new Border { BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(4, 5) };
+            relabel.Add(() => { toolbar.Background = B(pal.Surface); toolbar.BorderBrush = B(pal.Line); });
+            var bar = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2 };
+            backButton = Glyph(Icons.Prev, () => Go(page - Step), "PrevPageTip");
+            pageEntry = new TextBox { Width = 46, TextAlignment = TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(2, 3), MinHeight = 26, FontSize = 12 };
+            Tip(pageEntry, "PageTip");
+            pageEntry.KeyDown += (s, e) => {
+                if (e.Key != Key.Enter) return;
+                int v; if (int.TryParse(pageEntry.Text, out v)) Go(Math.Max(1, Math.Min(book.Count, v)) - 1);
+                pageEntry.Text = (page + 1).ToString(); viewer.Focus(); e.Handled = true;
+            };
+            pageTotal = Plain("", 12, true); pageTotal.Margin = new Thickness(6, 0);
+            nextButton = Glyph(Icons.Next, () => Go(page + Step), "NextPageTip");
+            bar.Children.Add(backButton); bar.Children.Add(pageEntry); bar.Children.Add(pageTotal); bar.Children.Add(nextButton);
+            bar.Children.Add(Divider());
+            bar.Children.Add(Glyph(Icons.Minus, () => ChangeZoom(-10), "ZoomOut"));
+            bar.Children.Add(Glyph(Icons.Plus, () => ChangeZoom(10), "ZoomIn"));
+            bar.Children.Add(Divider());
+            markButton = Glyph(Icons.Star, ToggleMark, "MarkTip");
+            bar.Children.Add(markButton);
+            bar.Children.Add(Divider());
+            bar.Children.Add(Glyph(Icons.Full, ToggleFullScreen, "FullBarTip"));
+            toolbar.Child = bar;
+            Grid.SetRow(toolbar, 1);
+            grid.Children.Add(toolbar);
+            var rest = BuildRest(); Grid.SetRowSpan(rest, 2);
+            grid.Children.Add(rest);
+            renderTimer.Tick += delegate { renderTimer.Stop(); Render(); };
+            return grid;
+        }
+        Border Divider() {
+            var d = new Border { Width = 1, Height = 17, Margin = new Thickness(7, 0), VerticalAlignment = VerticalAlignment.Center };
+            relabel.Add(() => d.Background = B(pal.Line));
+            return d;
+        }
+
+        void QueueRender() { renderTimer.Stop(); renderTimer.Start(); }
+
+        // Builds the pages for the current layout. Continuous reading uses a virtualising list, so long books stay quick.
+        void Render() {
+            if (book == null || viewer == null) return;
+            bodies.Clear(); headings.Clear(); pdfCache.Clear();
+            int keep = page;
+            if (pref.Layout == 0) {
+                pageList = new ItemsControl {
+                    ItemsPanel = new FuncTemplate<Panel>(() => new VirtualizingStackPanel()),
+                    ItemTemplate = new FuncDataTemplate<int>((n, _) => MakePage(n), false),
+                    ItemsSource = Enumerable.Range(0, book.Count).ToList(),
+                    Margin = new Thickness(16, 21, 16, 14), HorizontalAlignment = HorizontalAlignment.Center
+                };
+                pageHost = null;
+                viewer.Content = pageList;
+                Jump(keep);
+            } else {
+                pageList = null;
+                var host = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(16, 21, 16, 14), Spacing = 12 };
+                for (int n = page; n < Math.Min(page + Step, book.Count); n++) host.Children.Add(MakePage(n));
+                pageHost = host;
+                viewer.Content = host;
+                viewer.Offset = new Vector(0, 0);
+            }
+            UpdateStatus();
+        }
+
+        double Column {
+            get {
+                double available = Math.Max(100, (viewer.Bounds.Width > 0 ? viewer.Bounds.Width : 800) - 52);
+                return Math.Max(100, (available - (Step - 1) * 12) / Step);
+            }
+        }
+        double ViewHeight { get { return viewer.Bounds.Height > 0 ? viewer.Bounds.Height : 600; } }
+        double Scale(double w, double h) {
+            double col = Column;
+            if (pref.Zoom == -2) return Math.Max(.02, Math.Min(col / w, (ViewHeight - 42) / h));
+            if (pref.Zoom == -1) return Math.Max(.02, col / w);
+            if (pref.Zoom == 0) return book.IsPdf ? col / w : Math.Min(1.1, col / w);
+            return pref.Zoom / 100.0;
+        }
+
+        Control MakePage(int n) {
+            Control paper = book.IsPdf ? PdfPage(n) : TextPage(n);
+            paper.Measure(Size.Infinity);
+            double scale = Scale(paper.DesiredSize.Width, paper.DesiredSize.Height);
+            if (n == page) lastScale = scale;
+            if (book.IsPdf) ((Border)paper).Tag = scale;
+            return new LayoutTransformControl {
+                LayoutTransform = new ScaleTransform(scale, scale), Child = paper, Tag = n,
+                Margin = new Thickness(0, 0, 0, pref.Layout == 0 ? 14 : 0), HorizontalAlignment = HorizontalAlignment.Center
+            };
+        }
+
+        Control TextPage(int n) {
+            var part = book.Pages[n];
+            var font = new FontFamily(Fonts.Body(pref));
+            var content = new StackPanel();
+            var header = new DockPanel();
+            var folio = new TextBlock { Text = (n + 1).ToString("00") + "  /  " + book.Count.ToString("00"), FontSize = 12, Foreground = B(pal.Muted), FontFamily = new FontFamily("Menlo, Consolas") };
+            DockPanel.SetDock(folio, Dock.Right); header.Children.Add(folio);
+            header.Children.Add(new TextBlock { Text = book.Title, FontSize = 12, Foreground = B(pal.Muted), FontWeight = FontWeight.Medium, TextTrimming = TextTrimming.CharacterEllipsis });
+            content.Children.Add(header);
+            content.Children.Add(new Border { Height = 1, Background = B(pal.Line), Margin = new Thickness(0, 12, 0, 22) });
+            if (book.IsSample) content.Children.Add(new TextBlock { Text = "第" + "一二三四"[Math.Min(3, n)] + "章", FontSize = 13, Foreground = B(pal.Accent), FontWeight = FontWeight.SemiBold });
+            // A long chapter spans several pages; only its first page shows the chapter title.
+            if (part.StartsChapter) {
+                var title = Block(part.Heading, book.IsSample ? 36 : 29, font);
+                title.FontWeight = FontWeight.Bold; title.Margin = new Thickness(0, 8, 0, 19);
+                Track(headings, title, n, part.Heading, true);
+                content.Children.Add(title);
+            }
+            var body = Block(part.Body, pref.FontSize, font);
+            body.LineHeight = pref.FontSize * pref.LineHeight;
+            Track(bodies, body, n, part.Body, false);
+            content.Children.Add(body);
+            return new Border {
+                Width = 640, MinHeight = 560, Padding = new Thickness(42, 29, 42, 37), Child = content, VerticalAlignment = VerticalAlignment.Top,
+                Background = B(pal.Paper), BorderBrush = B(pal.Line), BorderThickness = new Thickness(1)
+            };
+        }
+        SelectableTextBlock Block(string text, double size, FontFamily font) {
+            return new SelectableTextBlock {
+                Text = text, FontSize = size, FontFamily = font, Foreground = B(pal.Ink), TextWrapping = TextWrapping.Wrap,
+                SelectionBrush = Faded(pal.Accent, .3), SelectionForegroundBrush = B(pal.Ink)
+            };
+        }
+        // Keeps a page's text block in the lookup while it is on screen, with its search marks.
+        void Track(Dictionary<int, SelectableTextBlock> map, SelectableTextBlock block, int n, string text, bool heading) {
+            block.AttachedToVisualTree += delegate { map[n] = block; Mark(block, n, text, heading); };
+            block.DetachedFromVisualTree += delegate { SelectableTextBlock now; if (map.TryGetValue(n, out now) && now == block) map.Remove(n); };
+            Mark(block, n, text, heading);
+        }
+
+        // PDF pages are drawn by PDFium in the background at the size they are shown, and kept for quick scrolling back.
+        readonly Dictionary<string, WriteableBitmap> pdfCache = new Dictionary<string, WriteableBitmap>();
+        Control PdfPage(int n) {
+            var size = book.PdfPageSize(n);
+            var holder = new Border { Width = size.Width, Height = size.Height, Background = B(pal.Paper), VerticalAlignment = VerticalAlignment.Top };
+            holder.AttachedToVisualTree += async delegate {
+                if (holder.Child != null) return;
+                double scale = holder.Tag is double ? (double)holder.Tag : 1;
+                int pixels = (int)Math.Ceiling(Math.Min(4096, size.Width * scale * RenderScaling));
+                string key = n + "/" + pixels + "/" + pref.Theme;
+                WriteableBitmap bitmap;
+                if (!pdfCache.TryGetValue(key, out bitmap)) {
+                    var current = book;
+                    try { bitmap = await current.RenderPdf(n, pixels, pal.Ink, pal.Paper, pal.Dark); }
+                    catch (Exception ex) { holder.Child = new TextBlock { Text = Text.L("此页无法显示。", "This page cannot be shown. ") + ex.Message, Foreground = B(pal.Ink), Margin = new Thickness(20), TextWrapping = TextWrapping.Wrap }; return; }
+                    if (current != book) return;
+                    if (pdfCache.Count > 24) pdfCache.Clear();
+                    pdfCache[key] = bitmap;
+                }
+                holder.Child = new Image { Source = bitmap, Stretch = Stretch.Fill };
+            };
+            return holder;
+        }
+
+        // Which page is at the top of the reading area while scrolling through continuous pages.
+        void TrackScroll() {
+            if (pageList == null || book == null) return;
+            int best = -1; double bestY = double.MinValue;
+            foreach (var c in pageList.GetRealizedContainers()) {
+                var at = c.TranslatePoint(new Point(0, 0), viewer);
+                if (at == null) continue;
+                double y = at.Value.Y;
+                int index = pageList.IndexFromContainer(c);
+                if (index < 0) continue;
+                if (y <= 60 && y > bestY) { bestY = y; best = index; }
+            }
+            if (best < 0) {
+                var first = pageList.GetRealizedContainers().Select(c => pageList.IndexFromContainer(c)).Where(i => i >= 0).DefaultIfEmpty(-1).Min();
+                best = first;
+            }
+            if (viewer.Offset.Y + viewer.Viewport.Height >= viewer.Extent.Height - 1 && book.Count > 0) best = Math.Max(best, LastVisible());
+            if (best >= 0 && best != page) {
+                page = best;
+                if (pref.Remember) record.Page = page;
+                SyncNav(); UpdateStatus(); SaveSoon();
+            }
+        }
+        int LastVisible() {
+            int last = -1;
+            foreach (var c in pageList.GetRealizedContainers()) {
+                var at = c.TranslatePoint(new Point(0, 0), viewer);
+                if (at != null && at.Value.Y < viewer.Viewport.Height) last = Math.Max(last, pageList.IndexFromContainer(c));
+            }
+            return last;
+        }
+
+        public void Go(int dest) {
+            if (book == null) return;
+            page = Math.Max(0, Math.Min(book.Count - 1, dest));
+            if (pref.Remember) record.Page = page;
+            SyncNav(); UpdateStatus(); SaveSoon();
+            if (pref.Layout == 0 && pageList != null) Jump(page); else Render();
+        }
+        // Scrolls continuous pages so the page's top is at the top of the reading area.
+        void Jump(int n) {
+            if (pageList == null) return;
+            suppressScroll++;
+            pageList.ScrollIntoView(n);
+            Dispatcher.UIThread.Post(() => {
+                try {
+                    var c = pageList.ContainerFromIndex(n);
+                    var at = c == null ? null : c.TranslatePoint(new Point(0, 0), viewer);
+                    if (at != null) viewer.Offset = new Vector(viewer.Offset.X, Math.Max(0, viewer.Offset.Y + at.Value.Y - (n == 0 ? 21 : 8)));
+                } finally { Dispatcher.UIThread.Post(() => suppressScroll--, DispatcherPriority.Background); }
+            }, DispatcherPriority.Loaded);
+        }
+
+        // ---------- Zoom ----------
+        string ZoomLabel { get { return pref.Zoom == 0 ? Text.L("自动", "Auto") : pref.Zoom == -1 ? Text.L("适合页宽", "Fit width") : pref.Zoom == -2 ? Text.L("适合整页", "Fit page") : pref.Zoom + "%"; } }
+        public int ZoomPercent { get { return pref.Zoom > 0 ? pref.Zoom : (int)Math.Round(lastScale * 100); } }
+        public void ChangeZoom(int delta) {
+            int current = ZoomPercent, next = delta > 0 ? (current / 10 + delta / 10) * 10 : ((current + 9) / 10 + delta / 10) * 10;
+            SetZoom(Math.Max(MinZoom, Math.Min(MaxZoom, next)));
+        }
+        public void SetZoom(int value) { pref.Zoom = value; Render(); SaveSoon(); }
+        void ZoomMenu() {
+            var menu = new ContextMenu();
+            Action<string, int> add = (label, z) => { var i = new MenuItem { Header = label }; i.Click += delegate { SetZoom(z); }; menu.Items.Add(i); };
+            add(Text.L("自动 (⌘0)", "Automatic (⌘0)"), 0); add(Text.L("适合页宽", "Fit width"), -1); add(Text.L("适合整页", "Fit page"), -2);
+            menu.Items.Add(new Separator());
+            foreach (int z in new[] { 50, 75, 100, 125, 150, 200, 300, 400 }) add(z + "%", z);
+            menu.Open(zoomButton);
+        }
+
+        // ---------- Search (⌘F) ----------
+        Border searchBar;
+        TextBox searchBox;
+        TextBlock searchCount;
+        Button searchPrev, searchNext;
+        List<SearchHit> hits = new List<SearchHit>();
+        int hitIndex = -1, searchVersion;
+        string searchedQuery;
+        Book searchedBook;
+        public const int MaxHits = 9999;
+        readonly DispatcherTimer searchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        public bool SearchOpen { get { return searchBar != null && searchBar.IsVisible; } }
+        public string SearchCountText { get { return searchCount.Text; } }
+
+        Control BuildSearchBar() {
+            searchBar = new Border { IsVisible = false, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 10, 24, 0), Padding = new Thickness(9, 5, 5, 5), CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(1) };
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
+            searchBox = new TextBox { Width = 190, FontSize = 12, Padding = new Thickness(6, 4), VerticalAlignment = VerticalAlignment.Center };
+            Tip(searchBox, "SearchTip");
+            searchBox.TextChanged += delegate { searchTimer.Stop(); searchTimer.Start(); };
+            searchBox.KeyDown += (s, e) => { if (e.Key == Key.Enter) { FindNext(e.KeyModifiers == KeyModifiers.Shift ? -1 : 1); e.Handled = true; } };
+            searchTimer.Tick += delegate { RunSearch(true); };
+            searchCount = Plain("", 12, true); searchCount.MinWidth = 64; searchCount.TextAlignment = TextAlignment.Center; searchCount.Margin = new Thickness(8, 0, 4, 0); searchCount.TextWrapping = TextWrapping.NoWrap;
+            searchPrev = Glyph(Icons.Up, () => FindNext(-1), "PrevMatchTip", 12);
+            searchNext = Glyph(Icons.Down, () => FindNext(1), "NextMatchTip", 12);
+            row.Children.Add(searchBox); row.Children.Add(searchCount); row.Children.Add(searchPrev); row.Children.Add(searchNext);
+            row.Children.Add(Glyph(Icons.Close, CloseSearch, "CloseSearchTip", 11));
+            searchBar.Child = row;
+            return searchBar;
+        }
+        void SearchStyle() { if (searchBar != null) { searchBar.Background = B(pal.Surface); searchBar.BorderBrush = B(pal.Line); } }
+        public void OpenSearch() {
+            searchBar.IsVisible = true;
+            searchBox.Focus(); searchBox.SelectAll();
+            if (searchedQuery != searchBox.Text || searchedBook != book) RunSearch(false);
+        }
+        public void CloseSearch() {
+            searchTimer.Stop(); ++searchVersion;
+            ClearSearch(true);
+            searchBar.IsVisible = false;
+            viewer.Focus();
+        }
+        void ClearSearch(bool repaint) {
+            hits = new List<SearchHit>(); hitIndex = -1; searchedQuery = null; searchedBook = null;
+            if (repaint) MarkAll();
+        }
+        public string SearchText { get { return searchBox.Text; } set { searchBox.Text = value; } }
+        async void RunSearch(bool jump) { await Search(jump); }
+        public async Task Search(bool jump) {
+            searchTimer.Stop();
+            string query = searchBox.Text ?? "";
+            var current = book;
+            int version = ++searchVersion;
+            hits = new List<SearchHit>(); hitIndex = -1; searchedQuery = query; searchedBook = current;
+            MarkAll();
+            if (query.Length > 0 && !current.IsPdf) {
+                searchCount.Text = Text.L("搜索中…", "Searching…");
+                var found = await Task.Run(() => current.Find(query, MaxHits));
+                if (version != searchVersion) return;
+                hits = found;
+            }
+            SearchStatus();
+            if (jump) FindNext(1); else MarkAll();
+        }
+        public void FindNext(int direction) {
+            if (searchedQuery != (searchBox.Text ?? "") || searchedBook != book) { RunSearch(true); return; }
+            if (hits.Count == 0) return;
+            if (hitIndex >= 0) hitIndex = (hitIndex + direction + hits.Count) % hits.Count;
+            else if (direction > 0) { hitIndex = hits.FindIndex(h => h.Page >= page); if (hitIndex < 0) hitIndex = 0; }
+            else { hitIndex = hits.FindLastIndex(h => h.Page < page); if (hitIndex < 0) hitIndex = hits.Count - 1; }
+            SearchStatus();
+            var hit = hits[hitIndex];
+            bool shown = pref.Layout == 0 ? bodies.ContainsKey(hit.Page) || headings.ContainsKey(hit.Page) : hit.Page >= page && hit.Page < page + Step;
+            if (!shown) Go(hit.Page);
+            MarkAll();
+            Dispatcher.UIThread.Post(() => ShowHit(hit), DispatcherPriority.Loaded);
+        }
+        void ShowHit(SearchHit hit) {
+            SelectableTextBlock block;
+            if (!(hit.InHeading ? headings : bodies).TryGetValue(hit.Page, out block) || block.TextLayout == null) return;
+            var rect = block.TextLayout.HitTestTextPosition(hit.Start);
+            var at = block.TranslatePoint(rect.TopLeft, viewer);
+            if (at == null) return;
+            double h = viewer.Viewport.Height, y = at.Value.Y;
+            if (y < h * .15 || y > h * .85) { suppressScroll++; viewer.Offset = new Vector(viewer.Offset.X, Math.Max(0, viewer.Offset.Y + y - h * .35)); Dispatcher.UIThread.Post(() => suppressScroll--, DispatcherPriority.Background); }
+            if (pref.Layout == 0 && hit.Page != page) { page = hit.Page; SyncNav(); UpdateStatus(); }
+        }
+        public void SearchStatus() {
+            if (searchCount == null || book == null) return;
+            string query = searchBox.Text ?? "";
+            searchCount.Text = query.Length == 0 ? "" : book.IsPdf ? Text.L("PDF 不支持", "Not for PDF") : hits.Count == 0 ? Text.L("无结果", "No results")
+                : (hitIndex < 0 ? "" : (hitIndex + 1) + " / ") + hits.Count + (hits.Count >= MaxHits ? "+" : "") + (hitIndex < 0 ? Text.L(" 个结果", " results") : "");
+            searchPrev.IsEnabled = searchNext.IsEnabled = hits.Count > 0;
+        }
+        void MarkAll() {
+            foreach (var kv in bodies.ToList()) Mark(kv.Value, kv.Key, book.Pages[kv.Key].Body, false);
+            foreach (var kv in headings.ToList()) Mark(kv.Value, kv.Key, book.Pages[kv.Key].Heading, true);
+        }
+        // Marks the matches in one text block; the current match is darker.
+        void Mark(SelectableTextBlock block, int n, string text, bool heading) {
+            var mine = searchedQuery == null || searchedBook != book ? new List<KeyValuePair<int, bool>>()
+                : hits.Select((h, i) => new { h, i }).Where(x => x.h.Page == n && x.h.InHeading == heading).Select(x => new KeyValuePair<int, bool>(x.h.Start, x.i == hitIndex)).ToList();
+            if (mine.Count == 0) { if (block.Inlines != null && block.Inlines.Count > 0) { block.Inlines = null; block.Text = text; } return; }
+            int len = searchedQuery.Length, pos = 0;
+            var inlines = new InlineCollection();
+            foreach (var m in mine.OrderBy(m => m.Key)) {
+                if (m.Key > pos) inlines.Add(new Run(text.Substring(pos, m.Key - pos)));
+                inlines.Add(new Run(text.Substring(m.Key, len)) { Background = Faded(pal.Accent, m.Value ? .45 : .2) });
+                pos = m.Key + len;
+            }
+            if (pos < text.Length) inlines.Add(new Run(text.Substring(pos)));
+            block.Text = null; block.Inlines = inlines;
+        }
+        public int MarkedBlocks { get { return bodies.Values.Concat(headings.Values).Count(b => b.Inlines != null && b.Inlines.Count > 1); } }
+
+        // ---------- Eye-rest reminder ----------
+        public static readonly TimeSpan RestEvery = TimeSpan.FromMinutes(30), RestSnooze = TimeSpan.FromMinutes(5);
+        public static int RestSeconds = 20;
+        bool restOpen;
+        public bool RestOpen { get { return restOpen; } }
+        public string RestStage { get; private set; }
+        Grid restOverlay;
+        Border restShade, restCard;
+        StackPanel restIntro, restCountdown;
+        TextBlock restMessage, restCount, restUnit, restTitle, restHint;
+        Button restStart, restLater, restDone;
+        Path restArc, restCheck;
+        Ellipse restTrack;
+        readonly DispatcherTimer restTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
+        readonly Stopwatch restWatch = new Stopwatch();
+
+        Control BuildRest() {
+            restOverlay = new Grid { IsVisible = false, Opacity = 0 };
+            restOverlay.Transitions = new Transitions { new DoubleTransition { Property = Visual.OpacityProperty, Duration = TimeSpan.FromMilliseconds(220), Easing = new CubicEaseOut() } };
+            restShade = new Border { Opacity = .6 };
+            restCard = new Border { Width = 380, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(16), BorderThickness = new Thickness(1), Padding = new Thickness(32, 30, 32, 26), BoxShadow = BoxShadows.Parse("0 8 34 0 #33000000") };
+            var inner = new Grid();
+            var close = Glyph(Icons.Close, () => CloseRest(true), "CloseEsc", 11);
+            close.HorizontalAlignment = HorizontalAlignment.Right; close.VerticalAlignment = VerticalAlignment.Top; close.Margin = new Thickness(0, -16, -20, 0);
+            inner.Children.Add(close);
+
+            restIntro = new StackPanel();
+            var badge = new Grid { Width = 84, Height = 84, HorizontalAlignment = HorizontalAlignment.Center };
+            var disc = new Ellipse(); var ring = new Ellipse { Margin = new Thickness(10), StrokeThickness = 1, Opacity = .18 };
+            var eye = new Canvas { Width = 44, Height = 44, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            var lid = new Path { Data = Geometry.Parse("M7,19 Q22,33 37,19"), StrokeThickness = 3.2, StrokeLineCap = PenLineCap.Round };
+            var lashes = new Path { Data = Geometry.Parse("M12.5,24.5 L9.5,29.5 M22,27.8 L22,33.6 M31.5,24.5 L34.5,29.5"), StrokeThickness = 2.4, StrokeLineCap = PenLineCap.Round };
+            var spark = new Path { Data = Geometry.Parse("M30,6 l1.1,2.9 2.9,1.1 -2.9,1.1 -1.1,2.9 -1.1,-2.9 -2.9,-1.1 2.9,-1.1 Z"), Opacity = .55 };
+            eye.Children.Add(lid); eye.Children.Add(lashes); eye.Children.Add(spark);
+            badge.Children.Add(disc); badge.Children.Add(ring); badge.Children.Add(eye);
+            relabel.Add(() => { disc.Fill = B(pal.Tint); ring.Stroke = B(pal.Accent); lid.Stroke = lashes.Stroke = B(pal.Accent); spark.Fill = B(pal.Accent); });
+            restIntro.Children.Add(badge);
+            var title = Label("RestTitle", 21); title.FontWeight = FontWeight.SemiBold; title.HorizontalAlignment = HorizontalAlignment.Center; title.Margin = new Thickness(0, 20, 0, 8);
+            restIntro.Children.Add(title);
+            restMessage = Plain("", 13, true); restMessage.HorizontalAlignment = HorizontalAlignment.Center; restMessage.TextAlignment = TextAlignment.Center;
+            restIntro.Children.Add(restMessage);
+            var advice = Label("RestAdvice", 13, true); advice.HorizontalAlignment = HorizontalAlignment.Center; advice.TextAlignment = TextAlignment.Center; advice.TextWrapping = TextWrapping.Wrap; advice.Margin = new Thickness(0, 4, 0, 0);
+            restIntro.Children.Add(advice);
+            var buttons = new UniformGrid { Columns = 2, Margin = new Thickness(0, 24, 0, 0) };
+            restLater = Flat(Label("RestLater"), SnoozeRest); restLater.Margin = new Thickness(0, 0, 5, 0); restLater.Padding = new Thickness(10, 9);
+            restStart = Flat("", StartRest); restStart.Margin = new Thickness(5, 0, 0, 0); restStart.Padding = new Thickness(10, 9); restStart.FontWeight = FontWeight.SemiBold;
+            restLater.HorizontalAlignment = restStart.HorizontalAlignment = HorizontalAlignment.Stretch;
+            buttons.Children.Add(restLater); buttons.Children.Add(restStart);
+            restIntro.Children.Add(buttons);
+            inner.Children.Add(restIntro);
+
+            restCountdown = new StackPanel { IsVisible = false };
+            var dial = new Grid { Width = 132, Height = 132, HorizontalAlignment = HorizontalAlignment.Center };
+            restTrack = new Ellipse { StrokeThickness = 5, Margin = new Thickness(3) };
+            restArc = new Path { StrokeThickness = 5, StrokeLineCap = PenLineCap.Round };
+            restCheck = new Path { Data = Geometry.Parse("M0,12 L9,21 L27,2"), StrokeThickness = 4.5, StrokeLineCap = PenLineCap.Round, StrokeJoin = PenLineJoin.Round, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, IsVisible = false };
+            var numbers = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            restCount = new TextBlock { FontSize = 42, FontWeight = FontWeight.Light, HorizontalAlignment = HorizontalAlignment.Center };
+            restUnit = Label("Seconds", 12, true); restUnit.HorizontalAlignment = HorizontalAlignment.Center;
+            numbers.Children.Add(restCount); numbers.Children.Add(restUnit);
+            dial.Children.Add(restTrack); dial.Children.Add(restArc); dial.Children.Add(restCheck); dial.Children.Add(numbers);
+            restCountdown.Children.Add(dial);
+            restTitle = Plain("", 19); restTitle.FontWeight = FontWeight.SemiBold; restTitle.HorizontalAlignment = HorizontalAlignment.Center; restTitle.Margin = new Thickness(0, 20, 0, 6);
+            restHint = Plain("", 13, true); restHint.HorizontalAlignment = HorizontalAlignment.Center; restHint.TextAlignment = TextAlignment.Center;
+            restDone = Flat("", () => CloseRest(true)); restDone.Margin = new Thickness(0, 22, 0, 0); restDone.Padding = new Thickness(10, 9); restDone.HorizontalAlignment = HorizontalAlignment.Stretch;
+            restCountdown.Children.Add(restTitle); restCountdown.Children.Add(restHint); restCountdown.Children.Add(restDone);
+            inner.Children.Add(restCountdown);
+
+            restCard.Child = inner;
+            restOverlay.Children.Add(restShade); restOverlay.Children.Add(restCard);
+            restTimer.Tick += delegate { TickRest(); };
+            return restOverlay;
+        }
+        void RestStyle() {
+            if (restCard == null) return;
+            restShade.Background = B(pal.Desk);
+            restCard.Background = B(pal.Surface); restCard.BorderBrush = B(pal.Line);
+            restTrack.Stroke = B(pal.Line); restArc.Stroke = restCheck.Stroke = B(pal.Accent);
+            restCount.Foreground = B(pal.Ink);
+            restStart.Background = B(pal.Accent); restStart.Foreground = B(pal.Surface); restStart.Content = Text.L("开始休息 " + RestSeconds + " 秒", "Rest for " + RestSeconds + " s");
+            restLater.BorderBrush = B(pal.Line);
+            if (RestStage != null) SetRestStage(RestStage);
+            if (restOpen) RestMessage();
+        }
+        void RestMessage() {
+            int minutes = Math.Max(1, (int)Math.Round(Timer.SinceBreak.TotalMinutes));
+            restMessage.Text = Text.L("你已经连续阅读了 " + minutes + " 分钟。", "You have been reading for " + minutes + " minutes.");
+        }
+        public void ShowRest() {
+            if (restOpen) return;
+            restOpen = true; UpdateTimer();
+            RestMessage();
+            SetRestStage("intro");
+            RestStyle();
+            restOverlay.IsVisible = true;
+            viewer.Effect = new BlurEffect { Radius = 7 };
+            Dispatcher.UIThread.Post(() => restOverlay.Opacity = 1, DispatcherPriority.Render);
+            restStart.Focus();
+        }
+        void SetRestStage(string stage) {
+            RestStage = stage;
+            bool done = stage == "done";
+            restIntro.IsVisible = stage == "intro";
+            restCountdown.IsVisible = stage != "intro";
+            restTitle.Text = done ? Text.L("休息好了", "All rested") : Text.L("看向远处", "Look into the distance");
+            restHint.Text = done ? Text.L("眼睛放松了，继续阅读吧。", "Your eyes have had a break. Back to reading.") : Text.L("放松肩膀，慢慢眨眨眼。", "Relax your shoulders and blink slowly.");
+            restDone.Content = done ? Text.L("继续阅读", "Keep reading") : Text.L("跳过", "Skip");
+            restDone.Background = done ? B(pal.Accent) : Brushes.Transparent;
+            restDone.Foreground = done ? B(pal.Surface) : B(pal.Ink);
+            restDone.BorderBrush = B(pal.Line);
+            restUnit.IsVisible = !done; restCount.IsVisible = !done; restCheck.IsVisible = done;
+        }
+        public void StartRest() { SetRestStage("countdown"); restWatch.Restart(); restTimer.Start(); TickRest(); restDone.Focus(); }
+        void TickRest() {
+            double left = RestSeconds - restWatch.Elapsed.TotalSeconds;
+            if (left <= 0) { restTimer.Stop(); Timer.SinceBreak = TimeSpan.Zero; SetRestStage("done"); DrawArc(1); restDone.Focus(); return; }
+            restCount.Text = ((int)Math.Ceiling(left)).ToString();
+            DrawArc(left / RestSeconds);
+        }
+        // The ring empties clockwise from the top as the rest runs down.
+        void DrawArc(double fraction) {
+            const double c = 66, r = 60.5;
+            if (fraction >= .9999) { restArc.Data = new EllipseGeometry(new Rect(c - r, c - r, 2 * r, 2 * r)); return; }
+            double angle = 2 * Math.PI * fraction;
+            var g = new StreamGeometry();
+            using (var ctx = g.Open()) {
+                ctx.BeginFigure(new Point(c, c - r), false);
+                ctx.ArcTo(new Point(c + r * Math.Sin(angle), c - r * Math.Cos(angle)), new Size(r, r), 0, fraction > .5, SweepDirection.Clockwise);
+                ctx.EndFigure(false);
+            }
+            restArc.Data = g;
+        }
+        public void SnoozeRest() { Timer.SinceBreak = RestEvery - RestSnooze; CloseRest(false); }
+        // Off-screen captures (RenderTargetBitmap) apply the screen scale twice inside a card with a shadow,
+        // and mishandle the blur, so screenshots turn both off for a moment. The window itself is unaffected.
+        public void BlurBehindRest(bool on) {
+            viewer.Effect = on && restOpen ? new BlurEffect { Radius = 7 } : null;
+            restCard.BoxShadow = on ? BoxShadows.Parse("0 8 34 0 #33000000") : default(BoxShadows);
+        }
+        public void CloseRest(bool rested) {
+            if (!restOpen) return;
+            restTimer.Stop();
+            if (rested) Timer.SinceBreak = TimeSpan.Zero;
+            restOpen = false; UpdateTimer();
+            restOverlay.Opacity = 0;
+            viewer.Effect = null;
+            DispatcherTimer.RunOnce(() => { if (!restOpen) restOverlay.IsVisible = false; }, TimeSpan.FromMilliseconds(240));
+        }
+    }
+}
