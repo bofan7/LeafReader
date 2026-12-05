@@ -21,6 +21,12 @@
 | **夜间主题 · Night theme** | **English interface** |
 | ![夜间](docs/images/windows-night.png) | ![English](docs/images/windows-english.png) |
 
+<p align="center"><b>macOS</b></p>
+
+| 阅读 · Reading | 护眼提醒 · Eye-rest reminder | English · 夜间 Night |
+|---|---|---|
+| ![macOS](docs/images/macos-reading.png) | ![macOS 护眼提醒](docs/images/macos-rest.png) | ![macOS English](docs/images/macos-english.png) |
+
 ---
 
 ## 中文
@@ -51,7 +57,7 @@
 - **全文搜索**：TXT / EPUB 全文搜索，所有结果高亮，逐个跳转。
 - **三种布局**：连续滚动、单页、双页；缩放 25%–400%，或自动适合页宽、整页。
 - **阅读主题**：日间、暖纸、夜间，可自定义背景色和文字色，PDF 也会跟着变色。
-- **字体**：宋体、黑体、楷体，可调字号和行距。
+- **字体**：宋体、黑体、楷体，可调字号和行距。macOS 自带的楷体（Kaiti SC）需要先在“字体册”里下载，没下载时用宋体代替。
 - **复制文字**：选中正文复制，Windows 版可以跨页拖动选择。
 - **今日阅读时间**：只在打开了书、窗口在前台时计时，每天凌晨 2 点重新计算，可关闭。
 - **护眼提醒**：每连续阅读 30 分钟，提醒你看向远处 20 秒，带倒计时，可关闭。
@@ -129,7 +135,7 @@ After that it opens like any other app.
 - **Search**: full-text search in TXT and EPUB, with every match highlighted.
 - **Three layouts**: continuous scrolling, single page, two-page spread; zoom from 25% to 400%, or fit width or the whole page.
 - **Themes**: day, sepia and night, with your own paper and text colours. PDF pages are recoloured too.
-- **Fonts**: serif (Song), sans (Hei) and Kai, with adjustable size and line spacing.
+- **Fonts**: serif (Song), sans (Hei) and Kai, with adjustable size and line spacing. On macOS, Kaiti SC has to be downloaded in Font Book first; until then Song is used.
 - **Copy text**: select and copy; on Windows a selection can run across pages.
 - **Reading time today**: counted only while a book is open and the window is in front, starting again at 2:00 each day. It can be turned off.
 - **Eye-rest reminder**: after 30 minutes of reading, a reminder to look into the distance for 20 seconds, with a countdown. It can be turned off.
