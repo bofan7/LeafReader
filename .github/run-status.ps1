@@ -1,5 +1,5 @@
 # Prints the jobs and current steps of a GitHub Actions run (development helper).
-param([Parameter(Mandatory)][string]$Run, [string]$Repo = 'bofan7/LeafReader')
+param([Parameter(Mandatory)][string]$Run, [string]$Repo = 'bofan7/WRead')
 $json = gh run view $Run --repo $Repo --json status,conclusion,jobs | ConvertFrom-Json
 "run: $($json.status) $($json.conclusion)"
 foreach ($j in $json.jobs) {

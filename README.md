@@ -10,7 +10,7 @@
 <p align="center">
   <a href="#中文">中文</a> ·
   <a href="#english">English</a> ·
-  <a href="https://github.com/bofan7/LeafReader/releases/latest">下载 Download</a>
+  <a href="https://github.com/bofan7/WRead/releases/latest">下载 Download</a>
 </p>
 
 ![WRead](docs/images/windows-day.png)
@@ -35,9 +35,9 @@
 
 | 系统 | 下载 | 说明 |
 |---|---|---|
-| Windows 10 / 11 | [WRead.exe](https://github.com/bofan7/LeafReader/raw/main/WRead.exe) | 下载后双击即可，无需安装。也在仓库根目录里，clone 或下载 ZIP 后直接运行 `WRead.exe`。 |
-| macOS（Apple 芯片 M1–M4） | [WRead-macOS-arm64.dmg](https://github.com/bofan7/LeafReader/releases/latest/download/WRead-macOS-arm64.dmg) | macOS 12 或更新版本 |
-| macOS（Intel 芯片） | [WRead-macOS-x64.dmg](https://github.com/bofan7/LeafReader/releases/latest/download/WRead-macOS-x64.dmg) | macOS 12 或更新版本 |
+| Windows 10 / 11 | [WRead.exe](https://github.com/bofan7/WRead/raw/main/WRead.exe) | 下载后双击即可，无需安装。也在仓库根目录里，clone 或下载 ZIP 后直接运行 `WRead.exe`。 |
+| macOS（Apple 芯片 M1–M4） | [WRead-macOS-arm64.dmg](https://github.com/bofan7/WRead/releases/latest/download/WRead-macOS-arm64.dmg) | macOS 12 或更新版本 |
+| macOS（Intel 芯片） | [WRead-macOS-x64.dmg](https://github.com/bofan7/WRead/releases/latest/download/WRead-macOS-x64.dmg) | macOS 12 或更新版本 |
 
 不知道 Mac 是哪种芯片：点左上角苹果菜单 →“关于本机”，“芯片”一栏写着 Apple M 系列就选 arm64，写着 Intel 就选 x64。
 
@@ -105,6 +105,10 @@ WRead 不联网，不收集任何数据。阅读进度和设置只保存在本�
   ```
 - 每次推送，GitHub Actions 都会在 Apple 芯片和 Intel 两种 Mac 上构建并自检；推送 `v*` 标签时自动发布 Release。
 
+### 许可证
+
+[MIT](LICENSE)：可以自由使用、修改和分发，包括商用，只需保留版权声明。
+
 ---
 
 ## English
@@ -113,9 +117,9 @@ WRead 不联网，不收集任何数据。阅读进度和设置只保存在本�
 
 | System | Download | Notes |
 |---|---|---|
-| Windows 10 / 11 | [WRead.exe](https://github.com/bofan7/LeafReader/raw/main/WRead.exe) | Download and double-click; nothing to install. It is also in the repository root, so after a clone or ZIP download just run `WRead.exe`. |
-| macOS (Apple silicon, M1–M4) | [WRead-macOS-arm64.dmg](https://github.com/bofan7/LeafReader/releases/latest/download/WRead-macOS-arm64.dmg) | macOS 12 or later |
-| macOS (Intel) | [WRead-macOS-x64.dmg](https://github.com/bofan7/LeafReader/releases/latest/download/WRead-macOS-x64.dmg) | macOS 12 or later |
+| Windows 10 / 11 | [WRead.exe](https://github.com/bofan7/WRead/raw/main/WRead.exe) | Download and double-click; nothing to install. It is also in the repository root, so after a clone or ZIP download just run `WRead.exe`. |
+| macOS (Apple silicon, M1–M4) | [WRead-macOS-arm64.dmg](https://github.com/bofan7/WRead/releases/latest/download/WRead-macOS-arm64.dmg) | macOS 12 or later |
+| macOS (Intel) | [WRead-macOS-x64.dmg](https://github.com/bofan7/WRead/releases/latest/download/WRead-macOS-x64.dmg) | macOS 12 or later |
 
 Not sure which Mac you have? Open the Apple menu → About This Mac. If "Chip" says Apple M-something, take arm64; if it says Intel, take x64.
 
@@ -182,3 +186,7 @@ WRead never goes online and collects nothing. Reading positions and settings sta
   dist/WRead.app/Contents/MacOS/WRead --self-test selftest   # checks the app and saves screenshots
   ```
 - On every push, GitHub Actions builds and self-tests the app on both Apple silicon and Intel Macs; pushing a `v*` tag publishes a release.
+
+### License
+
+[MIT](LICENSE): free to use, change and share, including commercially, as long as the copyright notice is kept.
