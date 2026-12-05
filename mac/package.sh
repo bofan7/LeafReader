@@ -24,6 +24,11 @@ codesign --verify --deep --strict "$app"
 
 # Disk image with a shortcut to Applications, so installing is a drag.
 mkdir -p dist/dmg; cp -R "$app" dist/dmg/; ln -s /Applications dist/dmg/Applications
-hdiutil create -volname "WRead" -srcfolder dist/dmg -ov -format UDZO "dist/WRead-macOS-$arch.dmg"
+# hdiutil on build machines sometimes fails with "Resource busy" while the system scans new files; try again.
+for attempt in 1 2 3 4 5; do
+  if hdiutil create -volname "WRead" -srcfolder dist/dmg -ov -format UDZO "dist/WRead-macOS-$arch.dmg"; then break; fi
+  if [ "$attempt" = 5 ]; then exit 1; fi
+  echo "hdiutil failed, trying again ($attempt)"; sleep $((attempt * 5))
+done
 rm -rf dist/dmg
 echo "Built dist/WRead-macOS-$arch.dmg"
